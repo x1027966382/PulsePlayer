@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浅色（默认） -->
+    <color name="bg">#F5F6FA</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_alt">#EDEFF5</color>
+    <color name="panel_top">#E9E4FF</color>
+    <color name="accent">#6B4EFF</color>
+    <color name="accent_teal">#0E9C8A</color>
+    <color name="text_primary">#12151C</color>
+    <color name="text_secondary">#6B7280</color>
+    <color name="track">#22000000</color>
+    <color name="stroke">#E3E6EE</color>
+
+    <!-- 播放页固定深色，不跟随主题 -->
+    <color name="player_text">#FFFFFF</color>
+    <color name="player_chip">#66000000</color>
+</resources>

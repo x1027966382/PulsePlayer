@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色 -->
+    <color name="bg">#0E0F13</color>
+    <color name="surface">#171A21</color>
+    <color name="surface_alt">#1F232C</color>
+    <color name="panel_top">#2E2159</color>
+    <color name="accent">#7C5CFF</color>
+    <color name="accent_teal">#33D6C0</color>
+    <color name="text_primary">#F2F4F8</color>
+    <color name="text_secondary">#8C93A3</color>
+    <color name="track">#33FFFFFF</color>
+    <color name="stroke">#2A2F3A</color>
+
+    <color name="player_text">#FFFFFF</color>
+    <color name="player_chip">#66000000</color>
+</resources>

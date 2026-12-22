@@ -22,11 +22,13 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pulse.player.data.DebugLog
+import com.pulse.player.data.EntryListLogic
 import com.pulse.player.data.LocalVideoRepository
 import com.pulse.player.data.MediaEntry
 import com.pulse.player.data.PlaybackStore
 import com.pulse.player.data.RecentItem
 import com.pulse.player.data.ServerConfig
+import com.pulse.player.data.ServerInput
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.ServerType
 import com.pulse.player.data.SettingsStore
@@ -35,9 +37,12 @@ import com.pulse.player.databinding.DialogAddServerBinding
 import com.pulse.player.net.SmbClient
 import com.pulse.player.net.WebDavClient
 import com.pulse.player.player.PlayerActivity
+import com.google.android.material.divider.MaterialDividerItemDecoration
 import com.pulse.player.ui.EntryAdapter
+import com.pulse.player.ui.VideoThumbLoader
 import com.pulse.player.ui.RecentAdapter
 import com.pulse.player.ui.ServerAdapter
+import com.pulse.player.util.TextFormat
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -47,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var entryAdapter: EntryAdapter
     private lateinit var serverAdapter: ServerAdapter
     private lateinit var recentAdapter: RecentAdapter
+    private var hairlineDecoration: MaterialDividerItemDecoration? = null
     private lateinit var serverStore: ServerStore
     private lateinit var settings: SettingsStore
     private lateinit var playbackStore: PlaybackStore
@@ -108,6 +114,16 @@ class MainActivity : AppCompatActivity() {
             layoutManager = LinearLayoutManager(this@MainActivity)
             adapter = entryAdapter
             setHasFixedSize(true)
+            // 编号列表发丝线分隔，左右各缩进 20dp 与内容对齐
+            hairlineDecoration =
+                MaterialDividerItemDecoration(this@MainActivity, LinearLayoutManager.VERTICAL).apply {
+                    dividerColor = ContextCompat.getColor(this@MainActivity, R.color.stroke)
+                    dividerThickness = 1
+                    dividerInsetStart = (20 * resources.displayMetrics.density).toInt()
+                    dividerInsetEnd = (20 * resources.displayMetrics.density).toInt()
+                    isLastItemDecorated = false
+                }
+            addItemDecoration(hairlineDecoration!!)
         }
         binding.rvRecent.apply {
             layoutManager = LinearLayoutManager(this@MainActivity, LinearLayoutManager.HORIZONTAL, false)
@@ -255,6 +271,13 @@ class MainActivity : AppCompatActivity() {
             if (gridMode) 10 else 0, binding.rvEntries.paddingBottom
         )
         entryAdapter.grid = gridMode
+        // 网格不画发丝线，列表才画
+        hairlineDecoration?.let { deco ->
+            val has = (0 until binding.rvEntries.itemDecorationCount)
+                .any { binding.rvEntries.getItemDecorationAt(it) === deco }
+            if (gridMode && has) binding.rvEntries.removeItemDecoration(deco)
+            if (!gridMode && !has) binding.rvEntries.addItemDecoration(deco)
+        }
         binding.btnView.setImageResource(if (gridMode) R.drawable.ic_list else R.drawable.ic_grid)
     }
 
@@ -272,40 +295,13 @@ class MainActivity : AppCompatActivity() {
         entryAdapter.showFolder = localRootSearch ||
             (currentServer == null && localFolder == FOLDER_ALL)
         entryAdapter.serverId = currentServer?.id
-        val filtered = if (query.isBlank()) base
-        else base.filter {
-            it.name.contains(query, ignoreCase = true) ||
-                it.folder.contains(query, ignoreCase = true)
-        }
-
-        val pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
-        val pinned = filtered.filter { it.uri == pinnedUri }
-        val rest = filtered.filterNot { it.uri == pinnedUri }
-        val sorted = pinned + when (sortMode) {
-            SORT_TIME -> rest.sortedWith(
-                if (sortAscending) {
-                    compareByDescending<MediaEntry> { it.isDirectory }.thenBy { it.modified }
-                } else {
-                    compareByDescending<MediaEntry> { it.isDirectory }.thenByDescending { it.modified }
-                }
-            )
-            SORT_SIZE -> rest.sortedWith(
-                if (sortAscending) {
-                    compareByDescending<MediaEntry> { it.isDirectory }.thenBy { it.size }
-                } else {
-                    compareByDescending<MediaEntry> { it.isDirectory }.thenByDescending { it.size }
-                }
-            )
-            else -> rest.sortedWith(
-                if (sortAscending) {
-                    compareByDescending<MediaEntry> { it.isDirectory }
-                        .thenByDescending { it.name.lowercase() }
-                } else {
-                    compareByDescending<MediaEntry> { it.isDirectory }
-                        .thenBy { it.name.lowercase() }
-                }
-            )
-        }
+        val sorted = EntryListLogic.filterAndSort(
+            base = base,
+            query = query,
+            sortMode = sortMode,
+            ascending = sortAscending,
+            pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
+        )
         entryAdapter.submitList(sorted)
         val isEmpty = sorted.isEmpty()
         binding.emptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
@@ -341,16 +337,16 @@ class MainActivity : AppCompatActivity() {
         }
         val label = getString(R.string.continue_hint, formatMs(target.position))
         binding.tvContinueLabel.text = target.title.ifBlank { label } + " · " + label
+        binding.tvContinueThumbTitle.text = target.title
+        binding.pbContinue.progress = (target.progress * 100).toInt()
+        VideoThumbLoader.bind(
+            binding.ivContinueThumb, binding.continuePlaceholder,
+            target.uri, target.serverId, false
+        )
         binding.continueRow.visibility = View.VISIBLE
     }
 
-    private fun formatMs(ms: Long): String {
-        val totalSec = ms / 1000
-        val h = totalSec / 3600
-        val m = totalSec % 3600 / 60
-        val s = totalSec % 60
-        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
-    }
+    private fun formatMs(ms: Long): String = TextFormat.formatClockPadded(ms)
 
     private fun onRecentClick(item: RecentItem) {
         // 最近播放本身就是一个列表：按当前显示顺序带过去，serverId 逐条带上，跨服务器也能切
@@ -612,7 +608,7 @@ class MainActivity : AppCompatActivity() {
         probingPath = true
         lifecycleScope.launch {
             binding.progress.visibility = View.VISIBLE
-            val result = runCatching { WebDavClient(server).findWorkingBase() }.getOrNull()
+            val result = runCatching { WebDavClient(server).findWorkingBase(skipPath = server.basePath) }.getOrNull()
             binding.progress.visibility = View.GONE
             probingPath = false
 
@@ -860,30 +856,21 @@ class MainActivity : AppCompatActivity() {
 
         // 从输入框读出配置，顺便把「地址里带端口」这种情况处理好
         fun readConfig(): ServerConfig? {
-            val rawHost = dialogBinding.etHost.text.toString().trim()
-                .removePrefix("smb://").removePrefix("http://").removePrefix("https://")
-                .trimEnd('/')
-            if (rawHost.isBlank()) {
+            val parsed = ServerInput.parseHost(dialogBinding.etHost.text.toString())
+            if (parsed == null) {
                 toast("地址不能为空")
                 return null
             }
             val type = currentType()
-            var hostPart = rawHost
-            var inlinePort: Int? = null
-            // 只在不是 IPv6 的情况下按冒号拆端口
-            if (!rawHost.contains('[') && rawHost.count { it == ':' } == 1) {
-                val p = rawHost.substringAfter(':').toIntOrNull()
-                if (p != null) {
-                    hostPart = rawHost.substringBefore(':')
-                    inlinePort = p
-                }
-            }
-            val port = inlinePort
-                ?: dialogBinding.etPort.text.toString().toIntOrNull()
-                ?: when (type) {
+            val hostPart = parsed.host
+            val port = ServerInput.resolvePort(
+                inlinePort = parsed.inlinePort,
+                portText = dialogBinding.etPort.text.toString(),
+                defaultPort = when (type) {
                     ServerType.SMB -> 445
                     ServerType.WEBDAV -> if (dialogBinding.swHttps.isChecked) 443 else 80
                 }
+            )
             val share = dialogBinding.etShare.text.toString().trim()
             return ServerConfig(
                 id = existing?.id ?: UUID.randomUUID().toString(),
@@ -1003,8 +990,8 @@ class MainActivity : AppCompatActivity() {
         /** 虚拟的「全部视频」文件夹 */
         const val FOLDER_ALL = "__all__"
 
-        const val SORT_NAME = 0
-        const val SORT_TIME = 1
-        const val SORT_SIZE = 2
+        const val SORT_NAME = EntryListLogic.SORT_NAME
+        const val SORT_TIME = EntryListLogic.SORT_TIME
+        const val SORT_SIZE = EntryListLogic.SORT_SIZE
     }
 }

@@ -98,6 +98,10 @@ class FlvRemuxEngine(
 
     private var failCount = 0
 
+    /** 历次定位/采样观测到的关键帧：重复拖到附近时直接复用，免一次 2MB 窗口读取 */
+    @Volatile
+    private var knownKeyframes: List<FlvAnchor> = emptyList()
+
     /** 后台线程回调，调用方自己切主线程 */
     var onIndexReady: ((FlvIndex) -> Unit)? = null
     var onIndexFailed: (() -> Unit)? = null
@@ -159,8 +163,11 @@ class FlvRemuxEngine(
         }
 
         val target = min(targetMs, idx.durationMs)
+        FlvLogic.cachedHit(knownKeyframes, target, HIT_TOLERANCE_MS)?.let { hit ->
+            return finishLocate(target, FlvStart(hit.offset, hit.timeMs), "命中已缓存关键帧")
+        }
         val avgRate = idx.totalLength.toDouble() / idx.durationMs.coerceAtLeast(1L)
-        val observations = mutableListOf<FlvAnchor>()
+        val observations = knownKeyframes.toMutableList()
         var cursor = interpolate(idx.anchors, target, idx.totalLength, idx.durationMs)
         var best: FlvAnchor? = null
         var aligned: FlvAnchor? = null
@@ -189,12 +196,8 @@ class FlvRemuxEngine(
 
             val hits = scanKeyframes(win, p)
             observations += hits
-            for (hit in hits) {
-                val prev = best
-                if (prev == null || abs(hit.timeMs - target) < abs(prev.timeMs - target)) {
-                    best = hit
-                }
-            }
+            knownKeyframes = FlvLogic.mergeKnown(knownKeyframes, hits)
+            best = FlvLogic.pickKeyframe(hits + listOfNotNull(best), target)
             val hitNow = best
             if (hitNow != null && abs(hitNow.timeMs - target) <= HIT_TOLERANCE_MS) {
                 return finishLocate(
@@ -423,6 +426,18 @@ class FlvRemuxEngine(
                     }.also { it.start() }
                 }
                 jobs.forEach { it.join() }
+                // 并行采样偶发 401（NAS 并发连接上限/瞬时拒绝）时串行重试一次，
+                // 否则锚点少一个，VBR 定位精度直接掉一档
+                for (i in wins.indices) {
+                    if (wins[i] == null) {
+                        val center = 13L + (total - 13L) * (i + 1) / (samples + 1)
+                        wins[i] = runCatching {
+                            readWindow(max(13L, center - sampleBytes / 2), sampleBytes)
+                        }.onFailure {
+                            DebugLog.log("REMUX", "采样窗口 " + (i + 1) + " 重试仍失败", it)
+                        }.getOrNull()
+                    }
+                }
                 wins.forEach { win -> win?.let { processSample(it, anchors) } }
             } else {
                 for (i in 1..samples) {
@@ -517,10 +532,16 @@ class FlvRemuxEngine(
         return value.coerceIn(13L, max(13L, total - 1))
     }
 
-    /** 采样点只用于「时间 ↔ 字节」曲线，绝不拿来当结束时间 */
+    /** 采样点只用于「时间 ↔ 字节」曲线，绝不拿来当结束时间。
+     *  窗口已经读回来了，把里面全部关键帧都收为锚点（零额外请求），
+     *  插值曲线更贴 VBR 实际码率，拖动首轮命中率更高。 */
     private fun processSample(win: Window, anchors: MutableList<FlvAnchor>) {
         val sp = alignTag(win.buf, win.filled)
-        if (sp >= 0) anchors += FlvAnchor(tagTimestamp(win.buf, sp), win.start + sp)
+        if (sp < 0) return
+        anchors += FlvAnchor(tagTimestamp(win.buf, sp), win.start + sp)
+        val hits = scanKeyframes(win, sp)
+        anchors += hits
+        knownKeyframes = FlvLogic.mergeKnown(knownKeyframes, hits)
     }
 
     /** 列出窗口 tag 链里的全部 video 关键帧，由 locate 挑最合适的那个 */

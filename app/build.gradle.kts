@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.pulse.player"
-        minSdk = 24
+        minSdk = 26 // libmpv 软解兜底要求 API 26+
         targetSdk = 34
-        versionCode = 21
-        versionName = "3.13"
+        versionCode = 22
+        versionName = "3.14"
     }
 
     // 固定签名：密钥文件由 CI 从 ci-keystore.p12.b64（密码加密的 PKCS12，可公开）
@@ -63,6 +63,11 @@ android {
         jvmTarget = "17"
     }
 
+    // libmpv 只带 arm64：全 ABI 会让 APK 多约 50MB，个人侧载以 arm64 为准
+    ndk {
+        abiFilters += listOf("arm64-v8a")
+    }
+
     buildFeatures {
         viewBinding = true
     }
@@ -103,6 +108,11 @@ dependencies {
     implementation("org.slf4j:slf4j-nop:1.7.36")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // libmpv 软解兜底（VP6F/Sorenson/RMVB 等硬解不支持的编码）。
+    // NextLib/Jellyfin 的 FFmpeg 扩展都没有 VP6 解码器，只有完整 libmpv 能播。
+    // AAR 为 GPL-3.0-or-later（FFmpeg GPL 组件），仓库公开需留意许可证义务。
+    implementation("io.github.midasvo:libmpv:1.5.1")
 
     // 服务器密码加密存储（EncryptedSharedPreferences，Keystore 托管主密钥）
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

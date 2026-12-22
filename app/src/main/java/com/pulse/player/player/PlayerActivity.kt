@@ -24,6 +24,7 @@ import android.os.Looper
 import android.util.Rational
 import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
@@ -44,7 +45,8 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.VideoSize
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -67,6 +69,7 @@ import com.pulse.player.data.ServerStore
 import com.pulse.player.data.SettingsStore
 import com.pulse.player.databinding.ActivityPlayerBinding
 import com.pulse.player.playback.FlvIndex
+import com.pulse.player.playback.SoftDecodeLogic
 import com.pulse.player.playback.FlvRemuxEngine
 import com.pulse.player.playback.FlvSession
 import com.pulse.player.playback.FlvStart
@@ -76,7 +79,7 @@ import com.pulse.player.net.CastProxyServer
 import com.pulse.player.net.DlnaControl
 import com.pulse.player.net.DlnaDiscovery
 import com.pulse.player.net.Renderer
-import java.util.Locale
+import com.pulse.player.util.TextFormat
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -102,6 +105,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private lateinit var settings: SettingsStore
     private lateinit var playbackStore: PlaybackStore
+
+    // ServerStore 构造要开 EncryptedSharedPreferences + Keystore 主密钥，
+    // 不能每次用都新建（此前 initPlayer/kickerText/投屏各建一次，都在主线程）
+    private val serverStore by lazy { ServerStore(this) }
 
     private var videoUri: String = ""
     private var videoTitle: String = ""
@@ -140,6 +147,9 @@ class PlayerActivity : AppCompatActivity() {
     private var forceResumeMs = 0L
     private var remuxSubtitle: MediaItem.SubtitleConfiguration? = null
     private var isFlvFile = false
+    private var softDecodeFallbackTried = false
+    private var videoPixelWidth = 0
+    private var videoPixelHeight = 0
     /** 播放器当前挂的是 FlvRemuxDataSource 输出的流（首帧挂的是原生流） */
     private var remuxStreamActive = false
 
@@ -204,6 +214,7 @@ class PlayerActivity : AppCompatActivity() {
     private val seekHandler = Handler(Looper.getMainLooper())
     private val tickSeek = object : Runnable {
         override fun run() {
+            updatePlayPauseIcon()
             updateSeekBar()
             checkAbLoop()
             updateMediaSessionState()
@@ -291,7 +302,8 @@ class PlayerActivity : AppCompatActivity() {
         binding.tvTitle.text = videoTitle
         binding.tvKicker.text = kickerText()
         binding.btnBack.setOnClickListener { finish() }
-        binding.tvSpeed.setOnClickListener { toggleSpeedPanel() }
+        binding.btnSpeed.setOnClickListener { toggleSpeedPanel() }
+        binding.btnPlayPause.setOnClickListener { togglePlayPause() }
         binding.btnStats.setOnClickListener { toggleStatsPanel() }
         binding.btnSubtitle.setOnClickListener { pickSubtitle() }
         binding.btnPip.setOnClickListener { enterPip() }
@@ -416,7 +428,7 @@ class PlayerActivity : AppCompatActivity() {
             finish()
             return
         }
-        val server = serverId?.let { ServerStore(this).find(it) }
+        val server = serverId?.let { serverStore.find(it) }
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -506,6 +518,27 @@ class PlayerActivity : AppCompatActivity() {
         exo.setPlaybackSpeed(currentSpeed)
 
         exo.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                // 硬解不支持的编码（VP6F 等）自动切 libmpv 软解兜底，只切一次防循环
+                if (!softDecodeFallbackTried &&
+                    SoftDecodeLogic.shouldFallbackToSoftDecode(error.errorCode)
+                ) {
+                    softDecodeFallbackTried = true
+                    DebugLog.log("MPV", "硬解失败 code=${error.errorCode}，切软解兜底：$videoTitle")
+                    startActivity(MpvPlayerActivity.intent(this@PlayerActivity, videoUri, videoTitle, serverId))
+                    finish()
+                } else {
+                    DebugLog.log("UI", "播放错误 code=${error.errorCode}：${error.message}")
+                    showIndicator("播放失败")
+                }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                videoPixelWidth = videoSize.width
+                videoPixelHeight = videoSize.height
+                applyAdaptiveLayout()
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) attachVolumeBoostOnce(exo)
                 if (playbackState == Player.STATE_READY && remuxMode) {
@@ -538,6 +571,7 @@ class PlayerActivity : AppCompatActivity() {
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
         binding.tvResizeValue.text = resizeLabel(binding.playerView.resizeMode)
+        applyAdaptiveLayout()
         runCatching { exo.skipSilenceEnabled = settings.skipSilence }
             .onFailure { DebugLog.log("UI", "跳过静音不可用：${it.message}") }
         setupPlaybackSession()
@@ -575,6 +609,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun releasePlayer() {
         indicatorHandler.removeCallbacks(saveProgress)
+        indicatorHandler.removeCallbacks(hideIndicator)
         statsHandler.removeCallbacks(refreshStats)
         seekHandler.removeCallbacks(warmupIndex)
         seekHandler.removeCallbacks(remuxWatchdog)
@@ -642,11 +677,7 @@ class PlayerActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------ 自建时间轴 / 转码兼容模式
 
-    private fun looksLikeFlv(uriString: String): Boolean = uriString
-        .substringBefore('?')
-        .substringAfterLast('/')
-        .substringAfterLast('\\')
-        .endsWith(".flv", ignoreCase = true)
+    private fun looksLikeFlv(uriString: String): Boolean = TextFormat.isFlvUri(uriString)
 
     /**
      * 系统 TimeBar 依赖 player.duration 与 SeekMap，遇到无索引 FLV 会被直接禁用。
@@ -670,7 +701,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun setupSeekOverlay() {
         binding.btnSeekBack.setOnClickListener { performSeek(absolutePosition() - 10_000L) }
         binding.btnSeekForward.setOnClickListener { performSeek(absolutePosition() + 10_000L) }
-        binding.tvRemuxMode.setOnClickListener { toggleRemuxMode() }
+        binding.btnRemuxMode.setOnClickListener { toggleRemuxMode() }
         // 进度条刻度固定为千分比，不随 duration 变化：v3.6 在索引完成的瞬间把 max
         // 从 100 改成 2612，若此时用户正在拖（updateSeekBar 因 seekDragging 直接 return），
         // 拖到一半会被当成几十秒，表现为「拖了又跳回开头」。
@@ -789,10 +820,14 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun updateModeBadge() {
-        binding.tvRemuxMode.text = getString(
+        // 图标格：亮铜 = 转码模式，白 = 原生；非 FLV 淡显
+        binding.ivRemuxMode.setColorFilter(
+            if (remuxMode) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
+        )
+        binding.btnRemuxMode.alpha = if (isFlvFile) 1f else 0.45f
+        binding.btnRemuxMode.contentDescription = getString(
             if (remuxMode) R.string.seek_mode_remux else R.string.seek_mode_native
         )
-        binding.tvRemuxMode.alpha = if (isFlvFile) 1f else 0.45f
     }
 
     /** 播放页右下角的小胶囊：FLV 可以随时在「转码 / 原生」之间切换，出问题有退路 */
@@ -820,8 +855,26 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun isPlaying(): Boolean = player?.isPlaying == true
 
+    private var lastPlayIconPlaying: Boolean? = null
+
+    private fun togglePlayPause() {
+        val p = player ?: return
+        if (p.isPlaying) p.pause() else p.play()
+        updatePlayPauseIcon()
+        binding.playerView.showController()
+    }
+
+    private fun updatePlayPauseIcon() {
+        val playing = isPlaying()
+        if (lastPlayIconPlaying == playing) return
+        lastPlayIconPlaying = playing
+        binding.btnPlayPause.setImageResource(
+            if (playing) R.drawable.ic_pause else R.drawable.ic_play
+        )
+    }
+
     private fun kickerText(): String {
-        val base = serverId?.let { ServerStore(this).find(it) }
+        val base = serverId?.let { serverStore.find(it) }
             ?.let { "${it.type.name} · ${it.name}" }
             ?: getString(R.string.local_library)
         return if (playlistUris.size > 1) {
@@ -833,22 +886,19 @@ class PlayerActivity : AppCompatActivity() {
 
     /** 首页把当前列表的三条平行数组传进来；从别处进来就退化成单条 */
     private fun readPlaylist() {
-        val uris = intent.getStringArrayListExtra(EXTRA_URIS)
-        if (uris.isNullOrEmpty()) {
-            playlistUris = mutableListOf(videoUri)
-            playlistTitles = mutableListOf(videoTitle)
-            playlistServers = mutableListOf(serverId.orEmpty())
-            playlistIndex = 0
-        } else {
-            playlistUris = uris.toMutableList()
-            playlistTitles = intent.getStringArrayListExtra(EXTRA_TITLES)?.toMutableList()
-                ?: mutableListOf()
-            playlistServers = intent.getStringArrayListExtra(EXTRA_SERVER_IDS)?.toMutableList()
-                ?: mutableListOf()
-            playlistIndex = intent.getIntExtra(EXTRA_INDEX, 0).coerceIn(0, playlistUris.lastIndex)
-        }
-        while (playlistTitles.size < playlistUris.size) playlistTitles.add("未命名")
-        while (playlistServers.size < playlistUris.size) playlistServers.add("")
+        val playlist = PlayerLogic.normalizePlaylist(
+            uris = intent.getStringArrayListExtra(EXTRA_URIS),
+            titles = intent.getStringArrayListExtra(EXTRA_TITLES),
+            servers = intent.getStringArrayListExtra(EXTRA_SERVER_IDS),
+            index = intent.getIntExtra(EXTRA_INDEX, 0),
+            fallbackUri = videoUri,
+            fallbackTitle = videoTitle,
+            fallbackServer = serverId
+        )
+        playlistUris = playlist.uris.toMutableList()
+        playlistTitles = playlist.titles.toMutableList()
+        playlistServers = playlist.servers.toMutableList()
+        playlistIndex = playlist.index
         applyPlaylistFields()
     }
 
@@ -913,7 +963,7 @@ class PlayerActivity : AppCompatActivity() {
                 text = "%02d".format(index + 1)
                 textSize = 11f
                 typeface = Typeface.MONOSPACE
-                setTextColor(if (selected) 0xFFB7A6FF.toInt() else 0x66FFFFFF.toInt())
+                setTextColor(if (selected) 0xFFC8803C.toInt() else 0x66FFFFFF.toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     dp(26f), LinearLayout.LayoutParams.WRAP_CONTENT
                 )
@@ -939,7 +989,7 @@ class PlayerActivity : AppCompatActivity() {
             row.addView(TextView(this).apply {
                 text = badge
                 textSize = 10f
-                setTextColor(if (selected) 0xFFB7A6FF.toInt() else 0x66FFFFFF.toInt())
+                setTextColor(if (selected) 0xFFC8803C.toInt() else 0x66FFFFFF.toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1048,10 +1098,8 @@ class PlayerActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------ 倍速（面板多选）
 
-    private fun normalizeSpeed(value: Float): Float {
-        if (speedOptions.any { abs(it - value) < 0.001f }) return value
-        return DEFAULT_SPEED
-    }
+    private fun normalizeSpeed(value: Float): Float =
+        PlayerLogic.normalizeSpeed(value, speedOptions, DEFAULT_SPEED)
 
     private fun formatSpeed(value: Float): String = PlayerFormat.formatSpeed(value)
 
@@ -1128,7 +1176,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun updateSpeedLabel() {
-        binding.tvSpeed.text = formatSpeed(currentSpeed)
+        // 倍速纯图标：非 1.0 时亮铜提示，数值在倍速面板/指示器看
+        binding.btnSpeed.setColorFilter(
+            if (abs(currentSpeed - 1.0f) < 0.001f) 0xFFFFFFFF.toInt() else 0xFFC8803C.toInt()
+        )
+        binding.btnSpeed.contentDescription = formatSpeed(currentSpeed)
         speedChips.forEachIndexed { index, chip ->
             chip.isSelected = abs(speedOptions[index] - currentSpeed) < 0.001f
         }
@@ -1261,13 +1313,13 @@ class PlayerActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 )
-                setPadding(0, dp(4f).toInt(), 0, dp(4f).toInt())
+                setPadding(0, dp(4f), 0, dp(4f))
             }
             row.addView(TextView(this).apply {
                 text = label
                 textSize = 11f
                 setTextColor(0x8CFFFFFF.toInt())
-                layoutParams = LinearLayout.LayoutParams(dp(64f).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(dp(64f), LinearLayout.LayoutParams.WRAP_CONTENT)
             })
             row.addView(TextView(this).apply {
                 text = value
@@ -1280,47 +1332,13 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun codecLabel(format: Format): String {
-        val name = when (format.sampleMimeType) {
-            MimeTypes.VIDEO_H264 -> "H.264 / AVC"
-            MimeTypes.VIDEO_H265 -> "H.265 / HEVC"
-            MimeTypes.VIDEO_VP9 -> "VP9"
-            MimeTypes.VIDEO_AV1 -> "AV1"
-            MimeTypes.VIDEO_MP4V -> "MPEG-4"
-            MimeTypes.VIDEO_MPEG2 -> "MPEG-2"
-            else -> format.sampleMimeType?.substringAfter('/')?.uppercase() ?: "未知"
-        }
-        return format.codecs?.let { "$name · $it" } ?: name
-    }
+    private fun codecLabel(format: Format): String = PlayerLabels.codecLabel(format)
 
-    private fun audioCodecLabel(format: Format): String = when (format.sampleMimeType) {
-        MimeTypes.AUDIO_AAC -> "AAC"
-        MimeTypes.AUDIO_AC3 -> "Dolby AC-3"
-        MimeTypes.AUDIO_E_AC3 -> "Dolby E-AC-3"
-        MimeTypes.AUDIO_DTS -> "DTS"
-        MimeTypes.AUDIO_OPUS -> "Opus"
-        MimeTypes.AUDIO_VORBIS -> "Vorbis"
-        MimeTypes.AUDIO_FLAC -> "FLAC"
-        MimeTypes.AUDIO_MPEG -> "MP3"
-        else -> format.sampleMimeType?.substringAfter('/')?.uppercase() ?: "未知"
-    }
+    private fun audioCodecLabel(format: Format): String = PlayerLabels.audioCodecLabel(format)
 
     private fun containerLabel(mime: String): String = PlayerFormat.containerLabel(mime)
 
-    private fun colorLabel(format: Format): String {
-        val info = format.colorInfo ?: return "SDR · BT.709"
-        val hdr = when (info.colorTransfer) {
-            C.COLOR_TRANSFER_ST2084 -> "HDR10"
-            C.COLOR_TRANSFER_HLG -> "HLG"
-            else -> if (info.colorSpace == C.COLOR_SPACE_BT2020) "广色域" else "SDR"
-        }
-        val space = when (info.colorSpace) {
-            C.COLOR_SPACE_BT709 -> "BT.709"
-            C.COLOR_SPACE_BT2020 -> "BT.2020"
-            else -> ""
-        }
-        return if (space.isBlank()) hdr else "$hdr · $space"
-    }
+    private fun colorLabel(format: Format): String = PlayerLabels.colorLabel(format)
 
     private fun channelLabel(count: Int): String = PlayerFormat.channelLabel(count)
 
@@ -1361,13 +1379,58 @@ class PlayerActivity : AppCompatActivity() {
             }
     }
 
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // manifest 已声明 configChanges，旋转不重建 Activity/播放器，只重算布局
+        applyAdaptiveLayout()
+    }
+
+    /**
+     * 自适应竖屏：竖屏+适应模式时视频区按宽度适配、控制区移到视频下方不遮挡；
+     * 横屏或填充/拉伸时全屏叠加（原行为）。比例模式与自适应不冲突。
+     */
+    private fun applyAdaptiveLayout() {
+        val portrait = !isLandscape()
+        val fit = binding.playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT
+        val metrics = resources.displayMetrics
+        val reserve = (240 * metrics.density).toInt()
+        val height = AdaptiveLayoutLogic.videoAreaHeight(
+            metrics.widthPixels, metrics.heightPixels,
+            videoPixelWidth, videoPixelHeight, portrait, fit, reserve
+        )
+        val pvParams = binding.playerView.layoutParams as FrameLayout.LayoutParams
+        if (height > 0) {
+            pvParams.height = height
+            pvParams.gravity = Gravity.TOP
+        } else {
+            pvParams.height = FrameLayout.LayoutParams.MATCH_PARENT
+            pvParams.gravity = Gravity.TOP
+        }
+        binding.playerView.layoutParams = pvParams
+
+        val seekParams = binding.seekOverlay.layoutParams as FrameLayout.LayoutParams
+        if (height > 0 && AdaptiveLayoutLogic.controlsBelowVideo(portrait, fit)) {
+            seekParams.gravity = Gravity.TOP
+            seekParams.topMargin = height + (12 * metrics.density).toInt()
+            seekParams.bottomMargin = 0
+            binding.scrimBottom.visibility = View.GONE
+        } else {
+            seekParams.gravity = Gravity.BOTTOM
+            seekParams.topMargin = 0
+            seekParams.bottomMargin = (14 * metrics.density).toInt()
+            binding.scrimBottom.visibility = View.VISIBLE
+        }
+        binding.seekOverlay.layoutParams = seekParams
+    }
+
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     /** 顶栏胶囊：一眼看出声音是从本机还是蓝牙出来 */
     private fun applyAudioOutput(info: AudioOutputInfo) {
         audioOutput = info
-        binding.tvOutput.text = info.shortLabel
+        binding.btnOutput.contentDescription = info.label
         binding.ivOutput.setImageResource(
             when (info.kind) {
                 OutputKind.BLUETOOTH -> R.drawable.ic_audio_bluetooth
@@ -1375,8 +1438,8 @@ class PlayerActivity : AppCompatActivity() {
                 else -> R.drawable.ic_audio_speaker
             }
         )
-        binding.tvOutput.setTextColor(
-            if (info.isBluetooth) 0xFF8EE3FF.toInt() else 0xFFFFFFFF.toInt()
+        binding.ivOutput.setColorFilter(
+            if (info.isBluetooth) 0xFFF5F2EB.toInt() else 0xFFFFFFFF.toInt()
         )
     }
 
@@ -1611,14 +1674,14 @@ class PlayerActivity : AppCompatActivity() {
             abA >= 0 -> "A ${formatTime(abA)}"
             else -> ""
         }
-        binding.btnAbLoop.setTextColor(if (abLoop) 0xFFB7A6FF.toInt() else 0xFF8EE3FF.toInt())
+        binding.btnAbLoop.setTextColor(if (abLoop) 0xFFC8803C.toInt() else 0xFFF5F2EB.toInt())
         updateAbQuick()
     }
 
-    /** 同步快捷栏的 AB 胶囊（亮起 = 正在循环） */
+    /** 同步更多面板的 AB 图标（亮铜 = 正在循环） */
     private fun updateAbQuick() {
-        binding.btnAbQuick.setTextColor(
-            if (abLoop) 0xFFB7A6FF.toInt() else 0xFFFFFFFF.toInt()
+        binding.ivAbQuick.setColorFilter(
+            if (abLoop) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
         )
     }
 
@@ -1632,8 +1695,8 @@ class PlayerActivity : AppCompatActivity() {
             toggleAbLoop()
             return
         }
+        // 没设点就留在更多面板里引导用下方 A/B 设点，不再跳回进度条
         showIndicator(getString(R.string.ab_quick_hint))
-        if (!locked) binding.seekOverlay.visibility = View.VISIBLE
     }
 
     // ------------------------------------------------------------ 列表循环模式
@@ -1700,19 +1763,20 @@ class PlayerActivity : AppCompatActivity() {
         }
         binding.btnRepeat.setText(label)
         binding.btnRepeat.setTextColor(
-            if (settings.repeatMode != 0) 0xFFB7A6FF.toInt() else 0xFFFFFFFF.toInt()
+            if (settings.repeatMode != 0) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
         )
-        binding.btnRepeatQuick.setText(repeatShortLabel())
-        binding.btnRepeatQuick.setTextColor(
-            if (settings.repeatMode != 0) 0xFFB7A6FF.toInt() else 0xFFFFFFFF.toInt()
+        // 快捷行循环纯图标：模式靠图标形态 + 亮铜区分，切换时指示器报名称
+        binding.btnRepeatQuick.setImageResource(
+            when (settings.repeatMode) {
+                2 -> R.drawable.ic_repeat_one
+                3 -> R.drawable.ic_shuffle
+                else -> R.drawable.ic_repeat
+            }
         )
-    }
-
-    private fun repeatShortLabel(): Int = when (settings.repeatMode) {
-        1 -> R.string.repeat_short_all
-        2 -> R.string.repeat_short_one
-        3 -> R.string.repeat_short_shuffle
-        else -> R.string.repeat_short_off
+        binding.btnRepeatQuick.setColorFilter(
+            if (settings.repeatMode != 0) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
+        )
+        binding.btnRepeatQuick.alpha = if (settings.repeatMode != 0) 1f else 0.75f
     }
 
     // ------------------------------------------------------------ DLNA 投屏
@@ -1802,7 +1866,7 @@ class PlayerActivity : AppCompatActivity() {
         val useProxy = scheme != "http" && scheme != "https"
         val castUrl = if (useProxy) {
             castProxy?.stop()
-            val proxy = CastProxyServer(this, serverId?.let { ServerStore(this).find(it) }, videoUri)
+            val proxy = CastProxyServer(this, serverId?.let { serverStore.find(it) }, videoUri)
             proxy.start()
             castProxy = proxy
             proxy.baseUrl
@@ -2008,6 +2072,7 @@ class PlayerActivity : AppCompatActivity() {
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
         pv.resizeMode = next
+        applyAdaptiveLayout()
         val label = resizeLabel(next)
         binding.tvResizeValue.text = label
         showIndicator(getString(R.string.resize_now, label))
@@ -2049,15 +2114,7 @@ class PlayerActivity : AppCompatActivity() {
                 return
             }
         }
-        val minutes = when (which) {
-            1 -> 15
-            2 -> 30
-            3 -> 45
-            4 -> 60
-            5 -> 90
-            else -> 0
-        }
-        if (minutes <= 0) return
+        val minutes = PlayerLogic.sleepMinutes(which) ?: return
         val r = Runnable {
             player?.pause()
             binding.tvSleepValue.text = getString(R.string.sleep_off)
@@ -2183,35 +2240,9 @@ class PlayerActivity : AppCompatActivity() {
         return getString(R.string.subtitle_off)
     }
 
-    private fun trackLabel(f: Format, index: Int): String {
-        val lang = f.language?.let {
-            runCatching { Locale.forLanguageTag(it).displayLanguage }.getOrDefault(it)
-        }.orEmpty()
-        val codec = (f.codecs ?: f.sampleMimeType?.substringAfterLast('/')).orEmpty()
-        val ch = if (f.channelCount > 0) "${f.channelCount}ch" else ""
-        val parts = listOfNotNull(
-            f.label?.takeIf { it.isNotBlank() },
-            lang.takeIf { it.isNotBlank() },
-            codec.takeIf { it.isNotBlank() },
-            ch.takeIf { it.isNotBlank() }
-        ).distinct()
-        return if (parts.isEmpty()) "轨道 $index" else parts.joinToString(" · ")
-    }
+    private fun trackLabel(f: Format, index: Int): String = PlayerLabels.trackLabel(f, index)
 
-    private fun mimeOf(uri: String): String {
-        val ext = uri.substringAfterLast('.').lowercase()
-        return when (ext) {
-            "mp4" -> "video/mp4"
-            "mkv" -> "video/x-matroska"
-            "flv" -> "video/x-flv"
-            "mov" -> "video/quicktime"
-            "ts" -> "video/mp2t"
-            "webm" -> "video/webm"
-            "avi" -> "video/avi"
-            "wmv" -> "video/x-ms-wmv"
-            else -> "video/mp4"
-        }
-    }
+    private fun mimeOf(uri: String): String = TextFormat.mimeOfUri(uri, "video/mp4")
 
     companion object {
         const val EXTRA_URI = "extra_uri"

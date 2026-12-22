@@ -32,8 +32,9 @@ class RecentAdapter(
                 remain > 0 -> "还剩 " + formatRemain(remain)
                 else -> "继续播放"
             }
+            binding.tvThumbTitle.text = item.title.ifBlank { "未命名" }
             VideoThumbLoader.bind(
-                binding.ivThumb, binding.ivRecentIcon, item.uri, item.serverId, false
+                binding.ivThumb, binding.placeholderBox, item.uri, item.serverId, false
             )
             binding.root.setOnClickListener { onClick(item) }
             binding.root.setOnLongClickListener {

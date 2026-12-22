@@ -11,6 +11,7 @@ import com.pulse.player.R
 import com.pulse.player.data.MediaEntry
 import com.pulse.player.databinding.ItemEntryBinding
 import com.pulse.player.databinding.ItemEntryGridBinding
+import com.pulse.player.util.TextFormat
 
 /**
  * 文件 / 视频条目，支持列表与网格两种形态。
@@ -53,7 +54,7 @@ class EntryAdapter(
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         val entry = getItem(position)
         when (holder) {
-            is ListHolder -> holder.bind(entry)
+            is ListHolder -> holder.bind(entry, position)
             is GridHolder -> holder.bind(entry)
         }
     }
@@ -83,7 +84,7 @@ class EntryAdapter(
         if (cached != null) return cached
         val color = ContextCompat.getColor(
             holder.itemView.context,
-            if (entry.isDirectory) R.color.accent_teal else R.color.accent
+            R.color.text_secondary
         )
         return ColorStateList.valueOf(color).also {
             if (entry.isDirectory) folderTint = it else fileTint = it
@@ -93,12 +94,15 @@ class EntryAdapter(
     inner class ListHolder(
         private val binding: ItemEntryBinding
     ) : RecyclerView.ViewHolder(binding.root) {
-        fun bind(entry: MediaEntry) {
+        fun bind(entry: MediaEntry, position: Int) {
+            // Editorial Noir 编号索引：01 起，铜色等宽
+            binding.tvIndex.text = ThumbLogic.indexLabel(position)
             binding.tvName.text = entry.name
             binding.tvSubtitle.text = subtitleOf(entry)
             binding.ivIcon.setImageResource(iconOf(entry))
             binding.ivIcon.imageTintList = colorOf(entry, this)
-            VideoThumbLoader.bind(binding.ivThumb, binding.ivIcon, entry.uri, serverId, entry.isDirectory)
+            binding.tvThumbTitle.text = entry.name
+            VideoThumbLoader.bind(binding.ivThumb, binding.placeholderBox, entry.uri, serverId, entry.isDirectory)
             binding.root.setOnClickListener { onClick(entry) }
         }
     }
@@ -111,7 +115,8 @@ class EntryAdapter(
             binding.tvSubtitle.text = subtitleOf(entry)
             binding.ivIcon.setImageResource(iconOf(entry))
             binding.ivIcon.imageTintList = colorOf(entry, this)
-            VideoThumbLoader.bind(binding.ivThumb, binding.ivIcon, entry.uri, serverId, entry.isDirectory)
+            binding.tvThumbTitle.text = entry.name
+            VideoThumbLoader.bind(binding.ivThumb, binding.placeholderBox, entry.uri, serverId, entry.isDirectory)
             binding.root.setOnClickListener { onClick(entry) }
         }
     }
@@ -120,28 +125,17 @@ class EntryAdapter(
         private const val TYPE_LIST = 0
         private const val TYPE_GRID = 1
 
-        fun formatDuration(ms: Long): String {
-            val total = (ms / 1000).toInt()
-            val h = total / 3600
-            val m = (total % 3600) / 60
-            val s = total % 60
-            return if (h > 0) "%d:%02d:%02d".format(h, m, s)
-            else "%d:%02d".format(m, s)
-        }
+        fun formatDuration(ms: Long): String = TextFormat.formatDuration(ms)
 
-        fun formatSize(bytes: Long): String = when {
-            bytes <= 0 -> "未知大小"
-            bytes >= 1L shl 30 -> "%.2f GB".format(bytes / 1073741824.0)
-            bytes >= 1L shl 20 -> "%.1f MB".format(bytes / 1048576.0)
-            else -> "%.0f KB".format(bytes / 1024.0)
-        }
+        fun formatSize(bytes: Long): String = TextFormat.formatSize(bytes)
 
         private val DIFF = object : DiffUtil.ItemCallback<MediaEntry>() {
             override fun areItemsTheSame(oldItem: MediaEntry, newItem: MediaEntry): Boolean =
                 oldItem.uri == newItem.uri
 
+            // 编号随位置变，排序/过滤后必须重绑刷新编号（缩略图有防闪烁保护）
             override fun areContentsTheSame(oldItem: MediaEntry, newItem: MediaEntry): Boolean =
-                oldItem == newItem
+                false
         }
     }
 }

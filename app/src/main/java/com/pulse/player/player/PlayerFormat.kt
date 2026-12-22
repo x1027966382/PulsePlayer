@@ -1,15 +1,10 @@
 package com.pulse.player.player
 
+import com.pulse.player.util.TextFormat
+
 /** 播放页纯格式化逻辑（从 PlayerActivity 拆出，可单测）。 */
 object PlayerFormat {
-    fun formatTime(ms: Long): String {
-        if (ms <= 0) return "0:00"
-        val total = (ms / 1000).toInt()
-        val h = total / 3600
-        val m = (total % 3600) / 60
-        val s = total % 60
-        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-    }
+    fun formatTime(ms: Long): String = TextFormat.formatDuration(ms)
 
     fun formatSpeed(value: Float): String {
         val text = if (value % 1f == 0f) value.toInt().toString() else value.toString()

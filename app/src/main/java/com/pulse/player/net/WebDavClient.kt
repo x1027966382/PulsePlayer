@@ -4,6 +4,7 @@ import android.util.Xml
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.MediaEntry
 import com.pulse.player.data.ServerConfig
+import com.pulse.player.util.TextFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -16,7 +17,6 @@ import java.io.IOException
 import java.io.StringReader
 import java.net.ConnectException
 import java.net.SocketTimeoutException
-import java.net.URLDecoder
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
@@ -57,9 +57,14 @@ class WebDavClient(private val server: ServerConfig) {
      *
      * 每个候选路径都试两种形态：带尾斜杠（WebDAV 集合的标准形态）和
      * 不带尾斜杠（个别服务端配置只认裸路径）。
+     *
+     * @param skipPath 调用方已经确认 404 的路径（如当前 basePath），不再重复试。
+     * 之前 /dav 会被试 3 次：首次打开 1 次 + 探测里带斜杠/裸路径各 1 次，
+     * 而 baseUrl() 恒带尾斜杠，两种形态实际是同一个 URL。
      */
-    suspend fun findWorkingBase(): PathProbe = withContext(Dispatchers.IO) {
+    suspend fun findWorkingBase(skipPath: String? = null): PathProbe = withContext(Dispatchers.IO) {
         val user = server.username
+        val skip = skipPath?.trim()?.let { if (it.isBlank() || it == "/") "/" else "/" + it.trim('/') }
         val candidates = buildList {
             add(server.basePath.trim())
             add("/")
@@ -74,15 +79,20 @@ class WebDavClient(private val server: ServerConfig) {
         }.map { it.ifBlank { "/" } }
             .map { if (it == "/") "/" else "/" + it.trim('/') }
             .distinct()
+            .filter { it != skip }
 
         val attempts = mutableListOf<String>()
+        val triedUrls = mutableSetOf<String>()
         for (path in candidates) {
-            // 先试标准形态（带尾斜杠），再试裸路径
+            // 先试标准形态（带尾斜杠），再试裸路径；同一 URL 只发一次
             for (withSlash in listOf(true, false)) {
                 val label = if (path == "/") "/" else path
                 val shown = if (withSlash) label else label.trimEnd('/').ifBlank { "/" }
+                val url = if (withSlash) baseUrl(path) else baseUrl(path).trimEnd('/').ifBlank { baseUrl(path) }
+                if (path == "/" && !withSlash) continue // 根路径裸形态与带斜杠是同一请求
+                if (!triedUrls.add(url)) continue
                 try {
-                    val entries = list(baseUrl(path), normalize = withSlash)
+                    val entries = list(url, normalize = withSlash)
                     DebugLog.log("WebDAV", "探测成功：$shown 可用（${entries.size} 项）")
                     return@withContext PathProbe(
                         foundPath = path,
@@ -226,7 +236,7 @@ class WebDavClient(private val server: ServerConfig) {
         var fullUrl = resolved.toString()
         if (isDirectory && !fullUrl.endsWith("/")) fullUrl += "/"
 
-        val decodedHref = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
+        val decodedHref = TextFormat.urlDecodeOrSelf(rawHref)
         val name = (displayName?.takeIf { it.isNotBlank() }
             ?: decodedHref.trimEnd('/').substringAfterLast('/')).ifBlank { "未命名" }
 
@@ -252,7 +262,7 @@ class WebDavClient(private val server: ServerConfig) {
     private fun isSelf(entryUrl: String, requestUrl: String): Boolean {
         fun normalize(u: String): String {
             val noQuery = u.substringBefore('?').substringBefore('#')
-            val decoded = runCatching { URLDecoder.decode(noQuery, "UTF-8") }.getOrDefault(noQuery)
+            val decoded = TextFormat.urlDecodeOrSelf(noQuery)
             return decoded.trimEnd('/').lowercase()
         }
         return normalize(entryUrl) == normalize(requestUrl)

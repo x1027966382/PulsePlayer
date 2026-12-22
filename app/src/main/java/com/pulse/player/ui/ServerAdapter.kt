@@ -23,14 +23,15 @@ class ServerAdapter(
     }
 
     override fun onBindViewHolder(holder: ServerViewHolder, position: Int) {
-        holder.bind(getItem(position))
+        holder.bind(getItem(position), position)
     }
 
     inner class ServerViewHolder(
         private val binding: ItemServerBinding
     ) : RecyclerView.ViewHolder(binding.root) {
 
-        fun bind(server: ServerConfig) {
+        fun bind(server: ServerConfig, position: Int) {
+            binding.tvIndex.text = ThumbLogic.indexLabel(position)
             binding.tvName.text = server.name
             binding.tvType.text = when (server.type) {
                 ServerType.SMB -> "SMB"
@@ -71,7 +72,7 @@ class ServerAdapter(
                 oldItem.id == newItem.id
 
             override fun areContentsTheSame(oldItem: ServerConfig, newItem: ServerConfig): Boolean =
-                oldItem == newItem
+                false
         }
     }
 }

@@ -5,6 +5,7 @@ import android.net.Uri
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.ServerConfig
 import com.pulse.player.playback.SchemeDispatchDataSource
+import com.pulse.player.util.TextFormat
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -314,10 +315,7 @@ class DlnaControl(private val renderer: Renderer) {
 
     /** 用 DLNA 绝对时间定位，而不是依赖电视自己发 HTTP Range */
     fun seek(ms: Long): Boolean {
-        val h = ms / 3_600_000
-        val m = (ms % 3_600_000) / 60_000
-        val s = (ms % 60_000) / 1000
-        val t = String.format("%02d:%02d:%02d", h, m, s)
+        val t = TextFormat.formatHmsPadded(ms)
         return soap("Seek", "<InstanceID>0</InstanceID><Unit>ABS_TIME</Unit><Target>$t</Target>")
     }
 
@@ -470,20 +468,6 @@ class CastProxyServer(
         runCatching { sock.close() }
     }
 
-    private fun mimeOf(uri: String): String {
-        val ext = uri.substringAfterLast('.').lowercase()
-        return when (ext) {
-            "mp4" -> "video/mp4"
-            "mkv" -> "video/x-matroska"
-            "flv" -> "video/x-flv"
-            "mov" -> "video/quicktime"
-            "ts" -> "video/mp2t"
-            "m3u8" -> "application/vnd.apple.mpegurl"
-            "webm" -> "video/webm"
-            "avi" -> "video/avi"
-            "wmv" -> "video/x-ms-wmv"
-            "mp3" -> "audio/mpeg"
-            else -> "application/octet-stream"
-        }
-    }
+    private fun mimeOf(uri: String): String =
+        TextFormat.mimeOfUri(uri, "application/octet-stream")
 }

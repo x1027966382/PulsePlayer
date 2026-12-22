@@ -201,7 +201,7 @@ class SettingsActivity : AppCompatActivity() {
         val text = TextView(this).apply {
             text = DebugLog.dump()
             textSize = 11f
-            setTextColor(0xFF8C93A3.toInt())
+            setTextColor(0xFF9A968E.toInt())
             typeface = android.graphics.Typeface.MONOSPACE
             setPadding(40, 32, 40, 32)
             setTextIsSelectable(true)

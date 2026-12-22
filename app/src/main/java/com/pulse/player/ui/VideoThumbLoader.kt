@@ -43,16 +43,24 @@ import java.util.concurrent.atomic.AtomicReference
  * - 内存 LruCache + 磁盘 JPEG 两级缓存，同一视频只解码一次，滚动列表不会反复拉流
  * - 网络抽帧复用 SchemeDispatchDataSource，所以 SMB / WebDAV 的认证、Range、自签名证书都和播放一致
  * - 抽帧用 ImageReader 接收画面，ExoPlayer 静音并禁用音频轨道，单线程串行避免占满硬解码器
- * - 8 秒超时保护，失败就退回原来的渐变占位图标，不影响列表
+ * - 8 秒超时保护，失败退回纯色+片名排版占位，不影响列表
+ * - 480×270 适配新布局（列表 112dp / 网格 / 最近 264dp / billboard 通栏）
+ * - 同 uri 多个等待者全部回调（旧版去重后只有第一个 holder 收到图）
+ * - 重绑同 uri 不清图防闪烁；失败 60 秒后可重试（网络瞬时失败不永久黑名单）
+ * - 网络抽帧遇近黑帧（片头黑场）自动换到 1/3 处重抽一次
  */
 @UnstableApi
 object VideoThumbLoader {
 
-    private const val W = 320
-    private const val H = 180
-    private const val DISK_MAX = 600
+    private const val W = 480
+    private const val H = 270
+    private const val DISK_MAX = 800
+    private const val FAIL_RETRY_MS = 60_000L
 
     private lateinit var app: Context
+    // 同 PlayerActivity：ServerStore 构造要开加密存储+Keystore，网络抽帧是串行队列，
+    // 每张图新建一次会把队列拖慢；init() 之后才会被访问
+    private val serverStore by lazy { ServerStore(app) }
     private lateinit var main: Handler
     private lateinit var disk: File
     private lateinit var memory: LruCache<String, Bitmap>
@@ -62,24 +70,27 @@ object VideoThumbLoader {
     }
     private val playerThread = HandlerThread("pulse-thumb-player").apply { start() }
     private val playerHandler = Handler(playerThread.looper)
-    private val failed = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-    /** 在途去重：快速滚动时同一 uri 只排一个任务，避免单线程队列被重复请求堵死 */
-    private val inFlight = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    /** 失败时刻表：60 秒内不重试，过期后允许再试（NAS 瞬时拒绝/弱网） */
+    private val failedAt = java.util.Collections.synchronizedMap(mutableMapOf<String, Long>())
+    /** 在途去重 + 等待者：同一 uri 只排一个任务，完成后通知所有等待的 holder */
+    private val waiters = java.util.Collections.synchronizedMap(
+        mutableMapOf<String, MutableList<Pair<java.lang.ref.WeakReference<ImageView>, java.lang.ref.WeakReference<View>>>>()
+    )
 
     @Synchronized
     fun init(context: Context) {
         if (::app.isInitialized) return
         app = context.applicationContext
         main = Handler(Looper.getMainLooper())
-        disk = File(app.cacheDir, "video_thumbs").apply { mkdirs() }
-        val kb = (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceAtMost(16 * 1024)
+        disk = File(app.cacheDir, "video_thumbs_v2").apply { mkdirs() }
+        val kb = (Runtime.getRuntime().maxMemory() / 1024 / 6).toInt().coerceAtMost(24 * 1024)
         memory = object : LruCache<String, Bitmap>(kb) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
         }
         trimDisk()
     }
 
-    /** 给列表 / 网格 / 最近播放卡片绑定缩略图；目录项传 isDirectory = true 直接显示图标 */
+    /** 给列表 / 网格 / 最近播放 / billboard 绑定缩略图；目录项传 isDirectory = true 直接显示占位 */
     fun bind(
         thumb: ImageView,
         icon: View,
@@ -88,6 +99,7 @@ object VideoThumbLoader {
         isDirectory: Boolean
     ) {
         init(thumb.context)
+        val sameUri = thumb.tag == uri
         thumb.tag = uri
         if (isDirectory || uri.startsWith("pulse-folder://")) {
             thumb.setImageBitmap(null)
@@ -99,25 +111,48 @@ object VideoThumbLoader {
             show(thumb, icon, uri, it)
             return
         }
-        thumb.setImageBitmap(null)
-        thumb.visibility = View.GONE
-        icon.visibility = View.VISIBLE
-        if (failed.contains(uri)) return
-        if (!inFlight.add(uri)) return
+        // 防闪烁：同 uri 重绑且已有图时不清图，等新结果直接替换
+        if (!(sameUri && thumb.drawable != null && thumb.visibility == View.VISIBLE)) {
+            thumb.setImageBitmap(null)
+            thumb.visibility = View.GONE
+            icon.visibility = View.VISIBLE
+        }
+        val failedTime = failedAt[uri]
+        if (failedTime != null && System.currentTimeMillis() - failedTime < FAIL_RETRY_MS) return
+
+        synchronized(waiters) {
+            val list = waiters[uri]
+            if (list != null) {
+                list.add(java.lang.ref.WeakReference(thumb) to java.lang.ref.WeakReference(icon))
+                return
+            }
+            waiters[uri] = mutableListOf(
+                java.lang.ref.WeakReference(thumb) to java.lang.ref.WeakReference(icon)
+            )
+        }
 
         worker.execute {
             try {
                 val bitmap = memory.get(uri) ?: readDisk(uri) ?: generate(uri, serverId)
+                val targets = synchronized(waiters) { waiters.remove(uri) }.orEmpty()
                 if (bitmap != null) {
                     memory.put(uri, bitmap)
+                    failedAt.remove(uri)
                     writeDisk(uri, bitmap)
-                    main.post { show(thumb, icon, uri, bitmap) }
+                    main.post {
+                        targets.forEach { (tRef, iRef) ->
+                            val tv = tRef.get(); val iv = iRef.get()
+                            if (tv != null && iv != null) show(tv, iv, uri, bitmap)
+                        }
+                    }
                 } else {
-                    // 失败集合设上限，防止长会话无限增长；满了清掉重来（可重试）
-                    synchronized(failed) { if (failed.size >= 512) failed.clear(); failed.add(uri) }
+                    synchronized(failedAt) {
+                        if (failedAt.size >= 512) failedAt.clear()
+                        failedAt[uri] = System.currentTimeMillis()
+                    }
                 }
-            } finally {
-                inFlight.remove(uri)
+            } catch (_: Exception) {
+                synchronized(waiters) { waiters.remove(uri) }
             }
         }
     }
@@ -163,7 +198,7 @@ object VideoThumbLoader {
                 ?.toLongOrNull() ?: 0L
             val at = if (duration > 3_000) duration * 1000L / 10 else 1_000L
             val frame = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            // 原始帧可能是 4K 全尺寸，只需 320 宽缩略图，缩放后回收原图省内存
+            // 原始帧可能是 4K 全尺寸，只需 480 宽缩略图，缩放后回收原图省内存
             if (frame == null || frame.width <= W) frame else {
                 val scaled = Bitmap.createScaledBitmap(
                     frame, W, (frame.height * W / frame.width).coerceAtLeast(1), true
@@ -194,7 +229,7 @@ object VideoThumbLoader {
                 }
             }
             try {
-                val server = serverId?.let { ServerStore(app).find(it) }
+                val server = serverId?.let { serverStore.find(it) }
                 val dataSourceFactory = SchemeDispatchDataSource.factory(app, server)
                 val p = ExoPlayer.Builder(app)
                     .setLooper(playerThread.looper)
@@ -207,12 +242,24 @@ object VideoThumbLoader {
                 p.volume = 0f
                 p.setVideoSurface(reader.surface)
 
+                var darkRetried = false
                 reader.setOnImageAvailableListener({ r ->
                     if (latch.count > 0) {
                         val image = runCatching { r.acquireLatestImage() }.getOrNull()
                         if (image != null) {
-                            result.set(runCatching { toBitmap(image) }.getOrNull())
+                            val bmp = runCatching { toBitmap(image) }.getOrNull()
                             image.close()
+                            // 片头黑场：近黑帧换到 1/3 处重抽一次，提高成功率/观感
+                            if (bmp != null && !darkRetried && isNearBlack(bmp)) {
+                                darkRetried = true
+                                val d = exo?.duration ?: C.TIME_UNSET
+                                if (d != C.TIME_UNSET && d > 6_000) {
+                                    bmp.recycle()
+                                    exo?.seekTo(d / 3)
+                                    return@setOnImageAvailableListener
+                                }
+                            }
+                            result.set(bmp)
                             latch.countDown()
                             playerHandler.post { cleanup() }
                         }
@@ -249,6 +296,24 @@ object VideoThumbLoader {
         return result.get()
     }
 
+    /** 采样平均亮度判近黑帧（片头黑场/淡入） */
+    internal fun isNearBlack(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width == 0 || bitmap.height == 0) return false
+        val pixels = mutableListOf<Int>()
+        val stepX = (bitmap.width / 16).coerceAtLeast(1)
+        val stepY = (bitmap.height / 9).coerceAtLeast(1)
+        var y = stepY / 2
+        while (y < bitmap.height) {
+            var x = stepX / 2
+            while (x < bitmap.width) {
+                pixels.add(bitmap.getPixel(x, y))
+                x += stepX
+            }
+            y += stepY
+        }
+        return ThumbLogic.isNearBlack(pixels.toIntArray())
+    }
+
     /** ImageReader 输出 RGBA_8888，plane[0] 就是像素，只需处理 rowStride 的行尾 padding */
     private fun toBitmap(image: Image): Bitmap {
         val plane = image.planes[0]
@@ -275,7 +340,7 @@ object VideoThumbLoader {
 
     private fun writeDisk(uri: String, bitmap: Bitmap) = runCatching {
         FileOutputStream(fileOf(uri)).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
         }
         Unit
     }

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">声影</string>
-    <string name="brand">PULSE VIDEO · v3.4</string>
+    <string name="brand">PULSEPLAYER</string>
     <string name="tab_local">本地视频</string>
     <string name="tab_network">网络存储</string>
     <string name="add_server">添加服务器</string>
@@ -180,6 +180,8 @@
 
     <!-- 更多面板 / 播放会话 -->
     <string name="cd_more">更多设置</string>
+    <string name="cd_play_pause">播放 / 暂停</string>
+    <string name="cd_speed">播放倍速</string>
     <string name="more_title">更多</string>
     <string name="row_resize">画面比例</string>
     <string name="resize_fit">适应</string>

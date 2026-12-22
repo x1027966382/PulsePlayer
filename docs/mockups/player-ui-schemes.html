@@ -1,0 +1,68 @@
+<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><style>
+*{margin:0;box-sizing:border-box;font-family:"Noto Sans CJK SC",sans-serif}
+body{background:#111;color:#eee;padding:28px}
+h1{font-size:22px;margin-bottom:6px}.sub{color:#999;font-size:13px;margin-bottom:20px}
+.row{display:flex;gap:24px}
+.col{flex:1}
+.tag{display:inline-block;background:#2b6cb0;border-radius:6px;padding:2px 10px;font-size:13px;margin-bottom:8px}
+.tag.rec{background:#2f9e44}
+.desc{color:#bbb;font-size:12.5px;line-height:1.7;margin-top:10px}
+.phone{position:relative;aspect-ratio:16/9;border-radius:14px;overflow:hidden;background:linear-gradient(135deg,#1c2b3a,#3a2b4a 55%,#14202a);border:1px solid #333}
+.phone:before{content:"";position:absolute;inset:0;background:radial-gradient(circle at 70% 30%,rgba(255,255,255,.14),transparent 45%)}
+.bar{position:absolute;left:0;right:0;display:flex;align-items:center;gap:8px;padding:10px 14px}
+.top{top:0;background:linear-gradient(rgba(0,0,0,.55),transparent)}
+.bottom{bottom:0;flex-direction:column;align-items:stretch;background:linear-gradient(transparent,rgba(0,0,0,.65));padding-bottom:12px}
+.ic{width:30px;height:30px;border-radius:50%;background:rgba(255,255,255,.14);display:flex;align-items:center;justify-content:center;font-size:13px;flex:none}
+.ic.big{width:44px;height:44px;font-size:18px;background:rgba(255,255,255,.22)}
+.title{flex:1;min-width:0}.title b{font-size:13px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.title span{font-size:10px;color:#ccc}
+.seek{display:flex;align-items:center;gap:8px;font-size:10px;color:#ddd}
+.track{flex:1;height:4px;border-radius:2px;background:rgba(255,255,255,.3);position:relative}
+.track i{position:absolute;left:0;top:0;bottom:0;width:38%;background:#fff;border-radius:2px}
+.track i:after{content:"";position:absolute;right:-5px;top:-4px;width:12px;height:12px;border-radius:50%;background:#fff}
+.ctrl{display:flex;align-items:center;justify-content:center;gap:14px;margin-top:8px}
+.spacer{flex:1}
+.rail{position:absolute;right:10px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:10px}
+.badge{font-size:10px;background:rgba(47,158,68,.85);border-radius:8px;padding:2px 8px}
+.sheet{position:absolute;right:12px;bottom:64px;background:rgba(20,20,24,.92);border:1px solid #444;border-radius:12px;padding:10px 12px;font-size:11px;line-height:2;color:#ddd}
+.sheet b{color:#fff}
+.hint{position:absolute;left:50%;bottom:58px;transform:translateX(-50%);font-size:10px;color:#ccc;background:rgba(0,0,0,.4);padding:3px 10px;border-radius:8px}
+</style></head><body>
+<h1>PulsePlayer 播放界面去拥挤方案</h1>
+<div class="sub">现状：顶栏 7 个图标 + 快捷行 8 个 + 进度区 A/B 4 个控件同时可见。以下三案功能不删，只改收纳方式。</div>
+<div class="row">
+
+<div class="col"><span class="tag rec">A 极简两层（推荐）</span>
+<div class="phone">
+  <div class="bar top"><div class="ic">‹</div><div class="title"><b>我不乖姐姐_20261222.flv</b><span>WebDAV · FLV 转封装</span></div><div class="ic">📺</div><div class="ic">⋯</div></div>
+  <div class="sheet"><b>更多</b><br>字幕 · 音轨 · 画面比例<br>倍速 · 睡眠定时 · 循环/AB<br>锁定 · 画中画 · 统计</div>
+  <div class="bar bottom">
+    <div class="seek"><span>22:54</span><div class="track"><i></i></div><span>60:15</span></div>
+    <div class="ctrl"><div class="ic">☰</div><div class="spacer"></div><div class="ic">⏮</div><div class="ic big">⏸</div><div class="ic">⏭</div><div class="spacer"></div><div class="ic">1.0x</div></div>
+  </div>
+</div>
+<div class="desc">顶栏只留 返回/标题/投屏/更多；底栏只留 进度+播放列表/上首/播放/下首/倍速。字幕、音轨、比例、睡眠、循环、AB、锁定、PiP、统计全部进「更多」分组面板。常驻控件 19→9，一次点击可达。改动最小：复用现有 morePanel 扩容。</div></div>
+
+<div class="col"><span class="tag">B 右侧工具栏</span>
+<div class="phone">
+  <div class="bar top"><div class="ic">‹</div><div class="title"><b>我不乖姐姐_20261222.flv</b><span>WebDAV · FLV 转封装</span></div></div>
+  <div class="rail"><div class="ic">📺</div><div class="ic">💬</div><div class="ic">🔒</div><div class="ic">⛶</div><div class="ic">⋯</div></div>
+  <div class="bar bottom">
+    <div class="seek"><span>22:54</span><div class="track"><i></i></div><span>60:15</span></div>
+    <div class="ctrl"><div class="ic">☰</div><div class="ic">⏮</div><div class="ic big">⏸</div><div class="ic">⏭</div><div class="ic">1.0x</div></div>
+  </div>
+</div>
+<div class="desc">投屏/字幕/锁定/PiP/更多 竖排右侧，拇指易达，顶底更空。缺点：右侧画面被占，竖屏视频时工具栏压画面；与现有手势区（右侧音量滑动）冲突，需改手势分区。</div></div>
+
+<div class="col"><span class="tag">C 情景模式</span>
+<div class="phone">
+  <div class="bar top"><div class="ic">‹</div><div class="title"><b>我不乖姐姐_20261222.flv</b><span>WebDAV</span></div><span class="badge">AB 循环中</span><span class="badge">1.5x</span></div>
+  <div class="hint">上滑打开控制台 · 长按锁定</div>
+  <div class="bar bottom">
+    <div class="seek"><span>22:54</span><div class="track"><i></i></div><span>60:15</span></div>
+    <div class="ctrl"><div class="ic">⏮</div><div class="ic big">⏸</div><div class="ic">⏭</div></div>
+  </div>
+</div>
+<div class="desc">默认只有 返回/标题/进度/播放控制；AB、循环、倍速等只在生效时以徽章显示；上滑唤出完整控制台。最干净，但发现性差，新功能入口要学；手势与现有亮度/音量/进度手势需重新划分，改动最大。</div></div>
+
+</div></body></html>

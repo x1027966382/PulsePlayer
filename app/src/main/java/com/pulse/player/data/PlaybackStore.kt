@@ -1,7 +1,7 @@
 package com.pulse.player.data
 
 import android.content.Context
-import java.net.URLDecoder
+import com.pulse.player.util.TextFormat
 import java.net.URLEncoder
 
 /** 最近播放的一条记录 */
@@ -89,8 +89,7 @@ class PlaybackStore(context: Context) {
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
-    private fun dec(value: String): String = runCatching { URLDecoder.decode(value, "UTF-8") }
-        .getOrDefault(value)
+    private fun dec(value: String): String = TextFormat.urlDecodeOrSelf(value)
 
     private fun keyPosition(uri: String) = "pos:$uri"
     private fun keyDuration(uri: String) = "dur:$uri"

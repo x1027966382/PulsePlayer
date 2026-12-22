@@ -74,6 +74,8 @@
     <string name="section_data">数据</string>
     <string name="setting_clear_history">清除播放记录</string>
     <string name="section_about">关于</string>
+    <string name="setting_check_update">检查更新</string>
+    <string name="setting_auto_update">自动检查更新</string>
     <string name="settings_footer">声影 · 本地与 NAS 视频播放器</string>
 
     <!-- 首页 -->

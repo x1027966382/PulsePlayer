@@ -130,6 +130,21 @@ class SettingsStore(context: Context) {
         get() = sp.getBoolean(KEY_SKIP_SILENCE, false)
         set(value) = sp.edit().putBoolean(KEY_SKIP_SILENCE, value).apply()
 
+    /** 启动时静默检查更新（每天最多一次），默认开 */
+    var autoUpdateCheck: Boolean
+        get() = sp.getBoolean(KEY_AUTO_UPDATE, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_UPDATE, value).apply()
+
+    /** 上次检查更新的时间戳（尝试即记，失败也算，避免反复打扰/请求） */
+    var lastUpdateCheckAt: Long
+        get() = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
+        set(value) = sp.edit().putLong(KEY_LAST_UPDATE_CHECK, value).apply()
+
+    /** 用户点「忽略此版本」的 tag，静默检查不再弹这一版；手动检查不受影响 */
+    var skippedUpdateTag: String
+        get() = sp.getString(KEY_SKIPPED_UPDATE, "") ?: ""
+        set(value) = sp.edit().putString(KEY_SKIPPED_UPDATE, value).apply()
+
     fun applyTheme() {
         AppCompatDelegate.setDefaultNightMode(
             when (themeMode) {
@@ -167,5 +182,8 @@ class SettingsStore(context: Context) {
         private const val KEY_DEFAULT_RESIZE = "default_resize"
         private const val KEY_VOLUME_BOOST = "volume_boost"
         private const val KEY_SKIP_SILENCE = "skip_silence"
+        private const val KEY_AUTO_UPDATE = "auto_update_check"
+        private const val KEY_LAST_UPDATE_CHECK = "last_update_check_at"
+        private const val KEY_SKIPPED_UPDATE = "skipped_update_tag"
     }
 }

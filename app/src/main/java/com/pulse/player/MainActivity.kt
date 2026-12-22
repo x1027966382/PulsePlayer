@@ -32,6 +32,7 @@ import com.pulse.player.data.ServerInput
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.ServerType
 import com.pulse.player.data.SettingsStore
+import com.pulse.player.data.UpdateChecker
 import com.pulse.player.databinding.ActivityMainBinding
 import com.pulse.player.databinding.DialogAddServerBinding
 import com.pulse.player.net.SmbClient
@@ -43,6 +44,7 @@ import com.pulse.player.ui.HeroCollapseLogic
 import com.pulse.player.ui.VideoThumbLoader
 import com.pulse.player.ui.RecentAdapter
 import com.pulse.player.ui.ServerAdapter
+import com.pulse.player.ui.UpdateDialog
 import com.pulse.player.util.TextFormat
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -247,14 +249,45 @@ class MainActivity : AppCompatActivity() {
         } else {
             requestPermission()
         }
-        DebugLog.consumeCrashNotice()?.let { notice ->
+        val crashNotice = DebugLog.consumeCrashNotice()
+        if (crashNotice != null) {
             MaterialAlertDialogBuilder(this)
                 .setTitle("上次异常退出")
-                .setMessage(notice)
+                .setMessage(crashNotice)
                 .setPositiveButton("复制日志") { _, _ -> copyToClipboard(DebugLog.dump()) }
                 .setNegativeButton("知道了", null)
                 .show()
+        } else {
+            // 崩溃提示优先，两个弹窗不叠；静默检查明天还会再查
+            checkUpdateSilently()
         }
+    }
+
+    /**
+     * 启动静默检查更新：开关开且距上次满一天才查（尝试即记时间，失败不重试打扰）。
+     * 只有发现未被忽略的新版才弹窗，其余情况只记日志。
+     */
+    private fun checkUpdateSilently() {
+        val now = System.currentTimeMillis()
+        if (!UpdateChecker.shouldSilentCheck(
+                settings.autoUpdateCheck, settings.lastUpdateCheckAt, now
+            )
+        ) return
+        settings.lastUpdateCheckAt = now
+        val current = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        }.getOrDefault("")
+        if (current.isBlank()) return
+        Thread {
+            val outcome = UpdateChecker.check(current)
+            if (outcome is UpdateChecker.Outcome.UpdateAvailable &&
+                outcome.release.tag != settings.skippedUpdateTag
+            ) {
+                runOnUiThread {
+                    UpdateDialog.show(this, outcome.release, settings, current)
+                }
+            }
+        }.start()
     }
 
     /**

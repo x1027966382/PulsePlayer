@@ -11,7 +11,9 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.PlaybackStore
 import com.pulse.player.data.SettingsStore
+import com.pulse.player.data.UpdateChecker
 import com.pulse.player.databinding.ActivitySettingsBinding
+import com.pulse.player.ui.UpdateDialog
 
 /**
  * 设置页：外观 / 播放 / 手势 / 数据 / 关于。
@@ -142,6 +144,7 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         binding.rowDebug.setOnClickListener { showDebugLog() }
+        binding.rowCheckUpdate.setOnClickListener { checkUpdateManually() }
 
         binding.tvVersion.text = versionLabel()
     }
@@ -160,6 +163,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.swNetworkThumbs.setOnCheckedChangeListener { _, checked -> settings.networkThumbnails = checked }
         binding.swVolumeBoost.setOnCheckedChangeListener { _, checked -> settings.volumeBoost = checked }
         binding.swSkipSilence.setOnCheckedChangeListener { _, checked -> settings.skipSilence = checked }
+        binding.swAutoUpdate.setOnCheckedChangeListener { _, checked -> settings.autoUpdateCheck = checked }
     }
 
     private fun refresh() {
@@ -183,7 +187,49 @@ class SettingsActivity : AppCompatActivity() {
         binding.swNetworkThumbs.isChecked = settings.networkThumbnails
         binding.swVolumeBoost.isChecked = settings.volumeBoost
         binding.swSkipSilence.isChecked = settings.skipSilence
+        binding.swAutoUpdate.isChecked = settings.autoUpdateCheck
     }
+
+    private var updateChecking = false
+
+    /** 手动检查：结果必有交代（新版弹窗 / 已是最新 / 失败原因），不受忽略版本影响 */
+    private fun checkUpdateManually() {
+        if (updateChecking) return
+        updateChecking = true
+        binding.tvUpdateValue.text = "检查中…"
+        val current = currentVersionName()
+        Thread {
+            val outcome = UpdateChecker.check(current)
+            settings.lastUpdateCheckAt = System.currentTimeMillis()
+            runOnUiThread {
+                updateChecking = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when (outcome) {
+                    is UpdateChecker.Outcome.UpdateAvailable -> {
+                        binding.tvUpdateValue.text = "有新版 ${outcome.release.displayVersion}"
+                        UpdateDialog.show(this, outcome.release, settings, current)
+                    }
+                    is UpdateChecker.Outcome.Latest -> {
+                        binding.tvUpdateValue.text = "已是最新"
+                        Toast.makeText(
+                            this, "已是最新版本 v$current", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    is UpdateChecker.Outcome.Failed -> {
+                        binding.tvUpdateValue.text = "检查失败"
+                        Toast.makeText(
+                            this, "检查更新失败：${outcome.reason}，请检查网络后重试",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun currentVersionName(): String = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+    }.getOrDefault("")
 
     private fun indexOfSpeed(value: Float): Int =
         speedValues.indexOfFirst { kotlin.math.abs(it - value) < 0.01f }.takeIf { it >= 0 } ?: 3

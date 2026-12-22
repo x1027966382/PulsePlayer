@@ -50,6 +50,7 @@ jobs:
           CI_KEY_PASSWORD: ${{ secrets.CI_KEY_PASSWORD }}
           CI_KEY_ALIAS: pulseplayer
         run: |
+          chmod +x gradlew
           ./gradlew assembleRelease --no-daemon || { echo "first attempt failed, retrying once"; sleep 20; ./gradlew assembleRelease --no-daemon; }
 
       - name: Verify Signing Fingerprint

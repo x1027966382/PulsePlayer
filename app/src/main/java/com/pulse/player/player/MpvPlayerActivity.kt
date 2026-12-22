@@ -93,8 +93,8 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         instance.setOptionString("cache", "yes")
         instance.setOptionString("demuxer-max-bytes", "64MiB")
         instance.setOptionString("demuxer-max-back-bytes", "16MiB")
-        registerStreamProtocol(
-            instance, "pulse", MpvDataStreamProvider(this, server, Uri.parse(uri))
+        instance.registerStreamProtocol(
+            "pulse", MpvDataStreamProvider(this, server, Uri.parse(uri))
         )
         instance.init()
         DebugLog.log("MPV", "软解兜底启动：$title")

@@ -71,6 +71,18 @@ class MainActivity : AppCompatActivity() {
     /** 继续播放的目标（最近一条没看完的记录） */
     private var continueTarget: RecentItem? = null
 
+    /** 首页顶部 billboard/最近是否因列表滚动被折叠（列表只露一截的问题） */
+    private var heroCollapsed = false
+    private var wantRecent = false
+    private var wantContinue = false
+
+    private fun applyHeroVisibility() {
+        binding.recentBlock.visibility =
+            if (wantRecent && !heroCollapsed) View.VISIBLE else View.GONE
+        binding.continueRow.visibility =
+            if (wantContinue && !heroCollapsed) View.VISIBLE else View.GONE
+    }
+
     /** 本机全部视频（带 folder），以及当前在看的本地文件夹；null = 文件夹总览 */
     private var localVideos: List<MediaEntry> = emptyList()
     private var localFolder: String? = null
@@ -124,6 +136,19 @@ class MainActivity : AppCompatActivity() {
                     isLastItemDecorated = false
                 }
             addItemDecoration(hairlineDecoration!!)
+            addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+                override fun onScrolled(
+                    rv: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int
+                ) {
+                    if (dy > 12 && !heroCollapsed && rv.canScrollVertically(-1)) {
+                        heroCollapsed = true
+                        applyHeroVisibility()
+                    } else if (dy < -12 && heroCollapsed && !rv.canScrollVertically(-1)) {
+                        heroCollapsed = false
+                        applyHeroVisibility()
+                    }
+                }
+            })
         }
         binding.rvRecent.apply {
             layoutManager = LinearLayoutManager(this@MainActivity, LinearLayoutManager.HORIZONTAL, false)
@@ -320,7 +345,8 @@ class MainActivity : AppCompatActivity() {
             currentServer == null &&
             !networkTab &&
             localFolder == null
-        binding.recentBlock.visibility = if (show) View.VISIBLE else View.GONE
+        wantRecent = show
+        applyHeroVisibility()
         if (show) recentAdapter.submitList(items.take(8))
         refreshContinueRow(items)
     }
@@ -332,7 +358,8 @@ class MainActivity : AppCompatActivity() {
         }
         continueTarget = target
         if (target == null) {
-            binding.continueRow.visibility = View.GONE
+            wantContinue = false
+            applyHeroVisibility()
             return
         }
         val label = getString(R.string.continue_hint, formatMs(target.position))
@@ -343,7 +370,8 @@ class MainActivity : AppCompatActivity() {
             binding.ivContinueThumb, binding.continuePlaceholder,
             target.uri, target.serverId, false
         )
-        binding.continueRow.visibility = View.VISIBLE
+        wantContinue = true
+        applyHeroVisibility()
     }
 
     private fun formatMs(ms: Long): String = TextFormat.formatClockPadded(ms)
@@ -528,8 +556,9 @@ class MainActivity : AppCompatActivity() {
         binding.pathBar.visibility = View.GONE
         binding.btnAddServer.visibility = View.VISIBLE
         binding.searchBar.visibility = View.GONE
-        binding.recentBlock.visibility = View.GONE
-        binding.continueRow.visibility = View.GONE
+        wantRecent = false
+        wantContinue = false
+        applyHeroVisibility()
         binding.rvEntries.layoutManager = LinearLayoutManager(this)
         val servers = serverStore.loadAll()
         serverAdapter.submitList(servers)
@@ -569,8 +598,9 @@ class MainActivity : AppCompatActivity() {
         binding.pathBar.visibility = View.VISIBLE
         binding.btnAddServer.visibility = View.GONE
         binding.searchBar.visibility = View.VISIBLE
-        binding.recentBlock.visibility = View.GONE
-        binding.continueRow.visibility = View.GONE
+        wantRecent = false
+        wantContinue = false
+        applyHeroVisibility()
         binding.progress.visibility = View.VISIBLE
         binding.emptyState.visibility = View.GONE
 

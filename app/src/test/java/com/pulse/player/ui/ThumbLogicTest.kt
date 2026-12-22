@@ -19,6 +19,54 @@ class ThumbLogicTest {
     }
 
     @Test
+    fun `stride padding 解包不花屏`() {
+        // 2x2 画面，rowStride 多 8 字节 padding（对齐到 16），填充 0xEE 哨兵
+        val bytes = ByteArray(32) { 0xEE.toByte() }
+        fun px(off: Int, r: Int, g: Int, b: Int) {
+            bytes[off] = r.toByte(); bytes[off + 1] = g.toByte()
+            bytes[off + 2] = b.toByte(); bytes[off + 3] = 0xFF.toByte()
+        }
+        px(0, 255, 0, 0); px(4, 0, 255, 0)       // 第一行 红 绿
+        px(16, 0, 0, 255); px(20, 255, 255, 0)   // 第二行 蓝 黄（跳过 padding）
+        val out = ThumbLogic.unpackRgba(bytes, 2, 2, rowStride = 16, pixelStride = 4)
+        assertEquals(
+            listOf(0xFFFF0000.toInt(), 0xFF00FF00.toInt(), 0xFF0000FF.toInt(), 0xFFFFFF00.toInt()),
+            out.toList()
+        )
+    }
+
+    @Test
+    fun `实际帧宽小于请求宽时按实际 stride 解包`() {
+        // 回归：曾按固定 480 宽读 320 宽帧，逐行错位成噪点条纹
+        val w = 4; val h = 3; val rowStride = w * 4
+        val bytes = ByteArray(rowStride * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val o = y * rowStride + x * 4
+            bytes[o] = (y * 10 + x).toByte(); bytes[o + 3] = 0xFF.toByte()
+        }
+        val out = ThumbLogic.unpackRgba(bytes, w, h, rowStride, 4)
+        assertEquals(w * h, out.size)
+        assertEquals(0xFF000000.toInt() or (21 shl 16), out[2 * w + 1])
+    }
+
+    @Test
+    fun `cropRect 只取有效区域`() {
+        val bytes = ByteArray(4 * 4 * 4) { 0xFF.toByte() }
+        val out = ThumbLogic.unpackRgba(bytes, 4, 4, 16, 4, cropLeft = 1, cropTop = 1, cropWidth = 2, cropHeight = 2)
+        assertEquals(4, out.size)
+    }
+
+    @Test
+    fun `居中裁剪 16比9`() {
+        // 竖版 540x960 裁上下
+        assertEquals(listOf(0, 328, 540, 303), ThumbLogic.centerCrop(540, 960, 480, 270).toList())
+        // 超宽 2560x1080 裁左右
+        assertEquals(listOf(320, 0, 1920, 1080), ThumbLogic.centerCrop(2560, 1080, 480, 270).toList())
+        // 正好 16:9 不裁
+        assertEquals(listOf(0, 0, 1920, 1080), ThumbLogic.centerCrop(1920, 1080, 480, 270).toList())
+    }
+
+    @Test
     fun `编号两位数`() {
         assertEquals("01", ThumbLogic.indexLabel(0))
         assertEquals("09", ThumbLogic.indexLabel(8))

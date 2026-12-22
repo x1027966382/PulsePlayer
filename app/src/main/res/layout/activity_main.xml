@@ -93,7 +93,7 @@
     <FrameLayout
         android:id="@+id/continueRow"
         android:layout_width="match_parent"
-        android:layout_height="196dp"
+        android:layout_height="160dp"
         android:layout_marginStart="20dp"
         android:layout_marginTop="18dp"
         android:layout_marginEnd="20dp"
@@ -188,7 +188,7 @@
         <TextView
             style="@style/Text.Pulse.SectionTitle"
             android:layout_marginStart="20dp"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="18dp"
             android:text="@string/recent_played" />
 
         <androidx.recyclerview.widget.RecyclerView
@@ -208,7 +208,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginStart="20dp"
-        android:layout_marginTop="24dp"
+        android:layout_marginTop="16dp"
         android:layout_marginEnd="20dp"
         android:orientation="horizontal">
 

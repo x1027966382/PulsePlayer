@@ -82,7 +82,7 @@ object VideoThumbLoader {
         if (::app.isInitialized) return
         app = context.applicationContext
         main = Handler(Looper.getMainLooper())
-        disk = File(app.cacheDir, "video_thumbs_v2").apply { mkdirs() }
+        disk = File(app.cacheDir, "video_thumbs_v3" // v3: 旧缓存含 stride 错位的花屏图，换目录失效).apply { mkdirs() }
         val kb = (Runtime.getRuntime().maxMemory() / 1024 / 6).toInt().coerceAtMost(24 * 1024)
         memory = object : LruCache<String, Bitmap>(kb) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
@@ -314,18 +314,32 @@ object VideoThumbLoader {
         return ThumbLogic.isNearBlack(pixels.toIntArray())
     }
 
-    /** ImageReader 输出 RGBA_8888，plane[0] 就是像素，只需处理 rowStride 的行尾 padding */
+    /**
+     * ImageReader 输出 RGBA_8888。用 image 实际宽高/cropRect/rowStride 解包：
+     * 解码器出帧尺寸未必等于请求尺寸，按固定 480 宽顺序读会逐行错位花屏。
+     * 解包后居中裁剪到 16:9 再缩到 480×270。
+     */
     private fun toBitmap(image: Image): Bitmap {
         val plane = image.planes[0]
-        val buffer = plane.buffer
-        val pixelStride = plane.pixelStride.coerceAtLeast(1)
-        val rowStride = plane.rowStride
-        val padding = (rowStride - pixelStride * W) / pixelStride
-        val padded = Bitmap.createBitmap(W + padding.coerceAtLeast(0), H, Bitmap.Config.ARGB_8888)
+        val buffer = plane.buffer.duplicate()
         buffer.rewind()
-        padded.copyPixelsFromBuffer(buffer)
-        return if (padding <= 0) padded else Bitmap.createBitmap(padded, 0, 0, W, H)
-            .also { if (it !== padded) padded.recycle() }
+        val bytes = ByteArray(buffer.remaining())
+        buffer.get(bytes)
+        val crop = image.cropRect
+        val pixels = ThumbLogic.unpackRgba(
+            bytes, image.width, image.height, plane.rowStride, plane.pixelStride,
+            crop.left, crop.top, crop.width(), crop.height()
+        )
+        val cw = crop.width().coerceAtLeast(1)
+        val ch = crop.height().coerceAtLeast(1)
+        val frame = Bitmap.createBitmap(pixels, cw, ch, Bitmap.Config.ARGB_8888)
+        if (cw == W && ch == H) return frame
+        val c = ThumbLogic.centerCrop(cw, ch, W, H)
+        val cropped = Bitmap.createBitmap(frame, c[0], c[1], c[2], c[3])
+        val scaled = Bitmap.createScaledBitmap(cropped, W, H, true)
+        if (cropped !== frame) frame.recycle()
+        if (scaled !== cropped) cropped.recycle()
+        return scaled
     }
 
     private fun fileOf(uri: String): File = File(disk, key(uri) + ".jpg")

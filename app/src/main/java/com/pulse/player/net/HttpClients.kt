@@ -101,7 +101,7 @@ object HttpClients {
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
-    @SuppressLint("TrustAllX509TrustManager")
+    @get:SuppressLint("TrustAllX509TrustManager")
     private val trustAllFactory: javax.net.ssl.SSLSocketFactory by lazy {
         val context = SSLContext.getInstance("TLS")
         context.init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())

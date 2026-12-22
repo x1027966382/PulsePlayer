@@ -18,9 +18,12 @@ import dev.jdtech.mpv.MpvStreamProvider
  */
 class MpvDataStreamProvider(
     private val context: Context,
-    private val server: ServerConfig?,
-    private val uri: Uri
+    server: ServerConfig?,
+    uri: Uri
 ) : MpvStreamProvider {
+    // 列表切歌时原地换目标，不用重建 mpv 实例/重新注册协议
+    @Volatile var server: ServerConfig? = server
+    @Volatile var uri: Uri = uri
     override fun open(url: String): MpvStream = MpvDataStream(context, server, uri)
 }
 

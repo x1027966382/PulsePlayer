@@ -20,15 +20,23 @@ object SoftDecodeLogic {
     const val ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED = 3003
     const val ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED = 3004
 
-    /** 这些错误切软解有意义；网络/IO 类错误切了也一样失败，不切。 */
-    fun shouldFallbackToSoftDecode(errorCode: Int): Boolean = when (errorCode) {
+    /**
+     * 这些错误切软解有意义；网络/IO 类错误切了也一样失败，不切。
+     *
+     * 注意 3003 是 PARSING_CONTAINER_UNSUPPORTED（容器不支持），不是解码器失败：
+     * Media3 FlvExtractor 只认 AVC+AAC，HEVC/VP6 的 FLV（抖音直播录制常见 HEVC）
+     * 会报 3003，这类文件硬解链路根本进不去，切软解是对的；
+     * AVC FLV 不会报 3003，不存在误切。
+     * 4003 解码中途失败只在开头（positionMs < 5s）切：播到一半失败多半是码流/网络问题，
+     * 切软解会丢进度和全部主播放页功能，不值得。
+     */
+    fun shouldFallbackToSoftDecode(errorCode: Int, positionMs: Long = 0L): Boolean = when (errorCode) {
         ERROR_CODE_DECODER_INIT_FAILED,
         ERROR_CODE_DECODER_QUERY_FAILED,
         ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
         ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
         ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> true
-        // 解码中途失败可能是码流损坏，也可能是硬解不支持的 profile，值得软解试一次
-        ERROR_CODE_DECODING_FAILED -> true
+        ERROR_CODE_DECODING_FAILED -> positionMs < 5_000L
         else -> false
     }
 

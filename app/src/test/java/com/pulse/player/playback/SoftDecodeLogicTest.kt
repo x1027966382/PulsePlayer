@@ -16,6 +16,15 @@ class SoftDecodeLogicTest {
     }
 
     @Test
+    fun `decoding failed mid playback does not fall back`() {
+        assertTrue(SoftDecodeLogic.shouldFallbackToSoftDecode(4003, 0L))
+        assertTrue(SoftDecodeLogic.shouldFallbackToSoftDecode(4003, 4_999L))
+        assertFalse(SoftDecodeLogic.shouldFallbackToSoftDecode(4003, 60_000L))
+        // 3003 容器不支持（HEVC/VP6 FLV）任何位置都切，硬解链路进不去
+        assertTrue(SoftDecodeLogic.shouldFallbackToSoftDecode(3003, 60_000L))
+    }
+
+    @Test
     fun `network and io errors do not fall back`() {
         assertFalse(SoftDecodeLogic.shouldFallbackToSoftDecode(2001)) // IO_NETWORK_CONNECTION_FAILED
         assertFalse(SoftDecodeLogic.shouldFallbackToSoftDecode(1000))

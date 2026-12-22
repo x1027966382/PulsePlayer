@@ -330,6 +330,11 @@ class PlayerActivity : AppCompatActivity() {
         binding.btnAbQuick.setOnClickListener { toggleAbQuick() }
         binding.btnMore.setOnClickListener { openMorePanel() }
         binding.btnCloseMore.setOnClickListener { closePanels() }
+        binding.btnResizeQuick.setOnClickListener { cycleResize() }
+        binding.btnSleepQuick.setOnClickListener { showSleepDialog() }
+        binding.btnAudioQuick.setOnClickListener { showAudioTrackDialog() }
+        binding.btnAbQuickRow.setOnClickListener { toggleAbQuick() }
+        binding.btnStatsQuick.setOnClickListener { toggleStatsPanel() }
         binding.rowResize.setOnClickListener { cycleResize() }
         binding.rowSleep.setOnClickListener { showSleepDialog() }
         binding.rowAudio.setOnClickListener { showAudioTrackDialog() }
@@ -521,11 +526,20 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 // 硬解不支持的编码（VP6F 等）自动切 libmpv 软解兜底，只切一次防循环
                 if (!softDecodeFallbackTried &&
-                    SoftDecodeLogic.shouldFallbackToSoftDecode(error.errorCode)
+                    SoftDecodeLogic.shouldFallbackToSoftDecode(error.errorCode, absolutePosition())
                 ) {
                     softDecodeFallbackTried = true
-                    DebugLog.log("MPV", "硬解失败 code=${error.errorCode}，切软解兜底：$videoTitle")
-                    startActivity(MpvPlayerActivity.intent(this@PlayerActivity, videoUri, videoTitle, serverId))
+                    DebugLog.log(
+                        "MPV",
+                        "硬解失败 code=${error.errorCode} cause=${error.cause?.javaClass?.simpleName}" +
+                            ":${error.cause?.message}，切软解兜底：$videoTitle"
+                    )
+                    startActivity(
+                        MpvPlayerActivity.intent(
+                            this@PlayerActivity, videoUri, videoTitle, serverId,
+                            playlistUris, playlistTitles, playlistServers, playlistIndex
+                        )
+                    )
                     finish()
                 } else {
                     DebugLog.log("UI", "播放错误 code=${error.errorCode}：${error.message}")
@@ -534,8 +548,16 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                videoPixelWidth = videoSize.width
-                videoPixelHeight = videoSize.height
+                // 旋转 90/270 的视频宽高互换；非方形像素按 pixelWidthHeightRatio 折算显示宽
+                val rotated = videoSize.unappliedRotationDegrees % 180 != 0
+                val ratio = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
+                if (rotated) {
+                    videoPixelWidth = videoSize.height
+                    videoPixelHeight = (videoSize.width * ratio).toInt()
+                } else {
+                    videoPixelWidth = (videoSize.width * ratio).toInt()
+                    videoPixelHeight = videoSize.height
+                }
                 applyAdaptiveLayout()
             }
 
@@ -1394,33 +1416,36 @@ class PlayerActivity : AppCompatActivity() {
         val portrait = !isLandscape()
         val fit = binding.playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT
         val metrics = resources.displayMetrics
-        val reserve = (240 * metrics.density).toInt()
-        val height = AdaptiveLayoutLogic.videoAreaHeight(
-            metrics.widthPixels, metrics.heightPixels,
-            videoPixelWidth, videoPixelHeight, portrait, fit, reserve
-        )
         val pvParams = binding.playerView.layoutParams as FrameLayout.LayoutParams
-        if (height > 0) {
-            pvParams.height = height
-            pvParams.gravity = Gravity.TOP
-        } else {
-            pvParams.height = FrameLayout.LayoutParams.MATCH_PARENT
-            pvParams.gravity = Gravity.TOP
-        }
-        binding.playerView.layoutParams = pvParams
-
         val seekParams = binding.seekOverlay.layoutParams as FrameLayout.LayoutParams
-        if (height > 0 && AdaptiveLayoutLogic.controlsBelowVideo(portrait, fit)) {
+        if (portrait && fit) {
+            // 竖屏自适应：视频区按宽高比完整适配（不拉伸不裁切），
+            // 在「顶栏下沿 ~ 控制区上沿」之间居中，控制区紧贴视频下方，
+            // 不再沉到屏幕底部与画面脱节留大片黑。
+            val reserve = (220 * metrics.density).toInt()
+            val availH = (metrics.heightPixels - reserve).coerceAtLeast(metrics.heightPixels / 3)
+            val (w, h) = AdaptiveLayoutLogic.fitSize(
+                metrics.widthPixels, availH, videoPixelWidth, videoPixelHeight
+            )
+            pvParams.width = w
+            pvParams.height = h
+            pvParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            pvParams.topMargin = ((availH - h) / 2).coerceAtLeast(0)
             seekParams.gravity = Gravity.TOP
-            seekParams.topMargin = height + (12 * metrics.density).toInt()
+            seekParams.topMargin = pvParams.topMargin + h + (12 * metrics.density).toInt()
             seekParams.bottomMargin = 0
             binding.scrimBottom.visibility = View.GONE
         } else {
+            pvParams.width = FrameLayout.LayoutParams.MATCH_PARENT
+            pvParams.height = FrameLayout.LayoutParams.MATCH_PARENT
+            pvParams.gravity = Gravity.TOP
+            pvParams.topMargin = 0
             seekParams.gravity = Gravity.BOTTOM
             seekParams.topMargin = 0
             seekParams.bottomMargin = (14 * metrics.density).toInt()
             binding.scrimBottom.visibility = View.VISIBLE
         }
+        binding.playerView.layoutParams = pvParams
         binding.seekOverlay.layoutParams = seekParams
     }
 

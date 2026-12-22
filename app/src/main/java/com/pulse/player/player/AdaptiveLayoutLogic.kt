@@ -29,6 +29,22 @@ object AdaptiveLayoutLogic {
         return byWidth.coerceIn(1, cap)
     }
 
+    /**
+     * 在 boxW×boxH 内按视频宽高比完整适配（不拉伸不裁切），返回显示宽高。
+     * 16:9/4:3/超宽占满宽，竖版占满高两侧留边。未知尺寸按 16:9。
+     */
+    fun fitSize(boxWidth: Int, boxHeight: Int, videoWidth: Int, videoHeight: Int): Pair<Int, Int> {
+        if (boxWidth <= 0 || boxHeight <= 0) return boxWidth.coerceAtLeast(0) to boxHeight.coerceAtLeast(0)
+        val vw = if (videoWidth > 0) videoWidth else 16
+        val vh = if (videoHeight > 0) videoHeight else 9
+        val byWidthH = (boxWidth.toLong() * vh / vw).toInt()
+        return if (byWidthH <= boxHeight) {
+            boxWidth to byWidthH.coerceAtLeast(1)
+        } else {
+            (boxHeight.toLong() * vw / vh).toInt().coerceAtLeast(1) to boxHeight
+        }
+    }
+
     /** 控制区是否应放在视频下方（而非叠加在视频上）。 */
     fun controlsBelowVideo(portrait: Boolean, fitMode: Boolean): Boolean = portrait && fitMode
 }

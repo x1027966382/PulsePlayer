@@ -13,6 +13,8 @@ android {
         targetSdk = 34
         versionCode = 22
         versionName = "3.14"
+        // libmpv 只带 arm64
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     // 固定签名：密钥文件由 CI 从 ci-keystore.p12.b64（密码加密的 PKCS12，可公开）
@@ -61,11 +63,6 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
-    }
-
-    // libmpv 只带 arm64：全 ABI 会让 APK 多约 50MB，个人侧载以 arm64 为准
-    ndk {
-        abiFilters += listOf("arm64-v8a")
     }
 
     buildFeatures {

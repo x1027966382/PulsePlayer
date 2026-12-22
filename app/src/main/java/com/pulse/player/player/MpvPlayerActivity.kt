@@ -16,7 +16,7 @@ import com.pulse.player.data.ServerStore
 import com.pulse.player.databinding.ActivityMpvPlayerBinding
 import com.pulse.player.playback.MpvDataStreamProvider
 import dev.jdtech.mpv.MPVLib
-import dev.jdtech.mpv.MpvStreams
+import dev.jdtech.mpv.registerStreamProtocol
 
 /**
  * libmpv 软解兜底播放页：只在 Media3 硬解不支持编码时进入
@@ -93,7 +93,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         instance.setOptionString("cache", "yes")
         instance.setOptionString("demuxer-max-bytes", "64MiB")
         instance.setOptionString("demuxer-max-back-bytes", "16MiB")
-        MpvStreams.registerStreamProtocol(
+        registerStreamProtocol(
             instance, "pulse", MpvDataStreamProvider(this, server, Uri.parse(uri))
         )
         instance.init()

@@ -82,7 +82,8 @@ object VideoThumbLoader {
         if (::app.isInitialized) return
         app = context.applicationContext
         main = Handler(Looper.getMainLooper())
-        disk = File(app.cacheDir, "video_thumbs_v3" // v3: 旧缓存含 stride 错位的花屏图，换目录失效).apply { mkdirs() }
+        // v3: 旧缓存含 stride 错位的花屏图，换目录失效
+        disk = File(app.cacheDir, "video_thumbs_v3").apply { mkdirs() }
         val kb = (Runtime.getRuntime().maxMemory() / 1024 / 6).toInt().coerceAtMost(24 * 1024)
         memory = object : LruCache<String, Bitmap>(kb) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024

@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import java.io.File
+import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
@@ -45,6 +46,37 @@ object DebugLog {
 
     private fun crashFile(ctx: Context) = File(ctx.filesDir, "crash_last.txt")
 
+    private fun breadcrumbFile(ctx: Context) = File(ctx.filesDir, "native_stage.txt")
+
+    /**
+     * 原生阶段面包屑：进 MediaCodec/Retriever 等原生抽帧前同步落盘，
+     * 正常完成即清除。原生崩溃 Java 接不住，但下次启动能看到崩在哪个文件哪一步，
+     * 并把该 uri 拉黑，避免每次打开都在同一文件上崩（崩溃环）。
+     */
+    fun markNativeStage(stage: String, uri: String) {
+        val ctx = appContext ?: return
+        runCatching {
+            FileOutputStream(breadcrumbFile(ctx)).use { out ->
+                out.write("${fullFmt.format(Date())}\n$stage\n$uri".toByteArray())
+                out.fd.sync()
+            }
+        }
+    }
+
+    fun clearNativeStage() {
+        val ctx = appContext ?: return
+        runCatching { breadcrumbFile(ctx).delete() }
+    }
+
+    /** 曾在抽帧时崩过进程的 uri，永久跳过抽帧（占位显示） */
+    fun isThumbBlacklisted(uri: String): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching {
+            ctx.getSharedPreferences("pulse_crash", Context.MODE_PRIVATE)
+                .getStringSet("thumb_blacklist", emptySet())?.contains(uri) == true
+        }.getOrDefault(false)
+    }
+
     private fun installCrashHandler(ctx: Context) {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
@@ -68,7 +100,18 @@ object DebugLog {
     }
 
     private fun checkPreviousExit(ctx: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        // 先读面包屑：上次若死在原生抽帧中途，这里还留着文件与阶段
+        val breadcrumb = runCatching {
+            breadcrumbFile(ctx).takeIf { it.isFile }?.readText()?.trim()
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            if (breadcrumb != null) {
+                log("CRASH", "上次疑似死在原生阶段：${breadcrumb.replace("\n", " | ")}")
+                blacklistFromBreadcrumb(ctx, breadcrumb)
+                runCatching { breadcrumbFile(ctx).delete() }
+            }
+            return
+        }
         runCatching {
             val am = ctx.getSystemService(ActivityManager::class.java) ?: return
             val info = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 1)
@@ -78,17 +121,41 @@ object DebugLog {
                 ApplicationExitInfo.REASON_CRASH_NATIVE -> "原生崩溃"
                 ApplicationExitInfo.REASON_LOW_MEMORY -> "低内存被系统杀掉"
                 ApplicationExitInfo.REASON_ANR -> "无响应（ANR）"
-                else -> return
+                else -> {
+                    // 正常退出却留着面包屑（被划掉等）：清掉，不误报不拉黑
+                    runCatching { breadcrumbFile(ctx).delete() }
+                    return
+                }
             }
             val prefs = ctx.getSharedPreferences("pulse_crash", Context.MODE_PRIVATE)
             if (info.timestamp <= prefs.getLong("last_exit_shown", 0L)) return
             val whenText = fullFmt.format(Date(info.timestamp))
             val desc = info.description?.takeIf { it.isNotBlank() } ?: ""
             log("CRASH", "上次退出：$reasonText（$whenText）$desc")
+            var extra = ""
+            if (breadcrumb != null) {
+                log("CRASH", "崩溃前最后原生阶段：${breadcrumb.replace("\n", " | ")}")
+                blacklistFromBreadcrumb(ctx, breadcrumb)
+                extra = "\n已跳过肇事文件的缩略图抽帧，不会再因此崩溃。"
+                runCatching { breadcrumbFile(ctx).delete() }
+            }
             pendingCrashNotice =
-                "上次打开时$reasonText（$whenText）。\n" +
+                "上次打开时$reasonText（$whenText）。$extra\n" +
                     "详情已记入调试日志，可在设置里复制发给开发者。"
             prefs.edit().putLong("last_exit_shown", info.timestamp).apply()
+        }
+    }
+
+    /** 面包屑第三行是 uri：拉黑它，下次启动不再抽这个文件的帧 */
+    private fun blacklistFromBreadcrumb(ctx: Context, breadcrumb: String) {
+        val uri = breadcrumb.lines().getOrNull(2)?.trim()?.takeIf { it.isNotBlank() } ?: return
+        runCatching {
+            val prefs = ctx.getSharedPreferences("pulse_crash", Context.MODE_PRIVATE)
+            val set = (prefs.getStringSet("thumb_blacklist", emptySet()) ?: emptySet())
+                .toMutableSet()
+            set.add(uri)
+            prefs.edit().putStringSet("thumb_blacklist", set).apply()
+            log("CRASH", "已拉黑肇事缩略图：$uri")
         }
     }
 
@@ -125,10 +192,20 @@ object DebugLog {
                 crashFile(ctx).takeIf { it.isFile }?.readText()?.take(8000)
             }.getOrNull()
         }
+        val stage = appContext?.let { ctx ->
+            runCatching {
+                breadcrumbFile(ctx).takeIf { it.isFile }?.readText()?.trim()
+            }.getOrNull()
+        }
         val body = if (lines.isEmpty()) "（日志是空的，先重试一次连接再来看）"
         else lines.joinToString("\n\n")
-        return if (crash.isNullOrBlank()) body
-        else "=== 上次崩溃记录 ===\n$crash\n\n=== 运行日志 ===\n$body"
+        val head = buildString {
+            if (!crash.isNullOrBlank()) append("=== 上次崩溃记录 ===\n$crash\n\n")
+            if (!stage.isNullOrBlank()) {
+                append("=== 未完成的原生阶段（疑似崩溃点） ===\n$stage\n\n")
+            }
+        }
+        return if (head.isEmpty()) body else "$head=== 运行日志 ===\n$body"
     }
 
     @Synchronized

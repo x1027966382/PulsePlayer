@@ -6,7 +6,6 @@ import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.media.Image
 import android.media.ImageReader
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -23,7 +22,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.ServerStore
@@ -169,65 +170,55 @@ object VideoThumbLoader {
         icon.visibility = View.GONE
     }
 
-    private fun generate(uri: String, serverId: String?): Bitmap? = runCatching {
+    private fun generate(uri: String, serverId: String?): Bitmap? {
+        // 曾在抽帧时崩过进程的文件永久跳过，断崩溃环（打开就崩多半是它）
+        if (DebugLog.isThumbBlacklisted(uri)) return null
         val isLocal = uri.startsWith("content://") || uri.startsWith("file://")
-        if (isLocal) localFrame(uri) else {
-            val allowNetwork = SettingsStore(app).networkThumbnails
-            if (allowNetwork) remoteFrame(uri, serverId) else null
+        // 本地高危容器直接占位：系统抽帧原生层崩了 Java 接不住。
+        // 网络 FLV 不在此列：走软解优先的 ExoPlayer 抽帧（见 remoteFrame），
+        // VP6 无解码器只会报错退占位，不进硬件解码器。
+        if (isLocal && ThumbLogic.isRiskyThumbFormat(uri)) return null
+        if (!isLocal && ThumbLogic.isRiskyThumbFormat(uri) &&
+            !uri.lowercase().substringBefore('?').let { it.endsWith(".flv") || it.endsWith(".f4v") }
+        ) return null
+        // 面包屑：原生崩溃后下次启动能看到崩在哪个文件，并拉黑它
+        DebugLog.markNativeStage(if (isLocal) "local-thumb" else "remote-thumb", uri)
+        return try {
+            runCatching {
+                if (isLocal) localFrame(uri) else {
+                    val allowNetwork = SettingsStore(app).networkThumbnails
+                    if (allowNetwork) remoteFrame(uri, serverId) else null
+                }
+            }.onFailure { DebugLog.log("THUMB", "抽帧异常，退回占位", it) }.getOrNull()
+        } finally {
+            DebugLog.clearNativeStage()
         }
-    }.onFailure { DebugLog.log("THUMB", "抽帧异常，退回占位", it) }.getOrNull()
+    }
 
-    /** 本机视频优先用系统已生成的缩略图，取不到再用 MediaMetadataRetriever 抽帧 */
+    /**
+     * 本机视频只用系统缩略图（loadThumbnail 在媒体提供方进程生成，
+     * 崩了也不拖死本进程）。不再用 MediaMetadataRetriever 进程内抽帧：
+     * 它走 libstagefright 原生层，异常码流可直接原生崩溃且 Java 接不住，
+     * 启动时 billboard+最近播放连抽正是「打开就崩」的头号嫌疑。
+     * 系统取不到就占位，宁缺毋崩。
+     */
     private fun localFrame(uri: String): Bitmap? {
         val parsed = Uri.parse(uri)
+        // content:// 看不到扩展名，按 MIME 判高危容器（FLV/RMVB/WMV 等不抽）
+        val mime = runCatching { app.contentResolver.getType(parsed) }.getOrNull()
+        if (ThumbLogic.isRiskyThumbFormat(mime)) return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val cached = runCatching {
+            return runCatching {
                 app.contentResolver.loadThumbnail(parsed, Size(W, H), null)
             }.getOrNull()
-            if (cached != null) return cached
-        } else {
-            @Suppress("DEPRECATION")
-            val cached = runCatching {
-                val id = parsed.lastPathSegment?.toLongOrNull() ?: return@runCatching null
-                MediaStore.Video.Thumbnails.getThumbnail(
-                    app.contentResolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null
-                )
-            }.getOrNull()
-            if (cached != null) return cached
         }
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(app, parsed)
-            val duration = retriever
-                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            val at = if (duration > 3_000) duration * 1000L / 10 else 1_000L
-            // 优先让系统直接出缩放帧：全尺寸帧（4K 约 33MB/张）启动重抽多张易 OOM
-            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                runCatching {
-                    retriever.getScaledFrameAtTime(
-                        at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, W, H
-                    )
-                }.getOrNull()
-            } else {
-                val vw = retriever.extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
-                )?.toIntOrNull() ?: 0
-                // 老系统没有缩放抽帧且源分辨率过大时放弃，退回占位不冒险
-                if (vw in 1..1920) {
-                    retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                } else null
-            }
-            if (frame == null || frame.width <= W) frame else {
-                val scaled = Bitmap.createScaledBitmap(
-                    frame, W, (frame.height * W / frame.width).coerceAtLeast(1), true
-                )
-                if (scaled !== frame) frame.recycle()
-                scaled
-            }
-        } finally {
-            runCatching { retriever.release() }
-        }
+        @Suppress("DEPRECATION")
+        return runCatching {
+            val id = parsed.lastPathSegment?.toLongOrNull() ?: return@runCatching null
+            MediaStore.Video.Thumbnails.getThumbnail(
+                app.contentResolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null
+            )
+        }.getOrNull()
     }
 
     /**
@@ -243,6 +234,10 @@ object VideoThumbLoader {
             var exo: ExoPlayer? = null
             val cleanup = {
                 if (released.compareAndSet(false, true)) {
+                    // 先摘监听与 surface 再释放播放器，最后关 reader：
+                    // 解码器还在往已关闭的 ImageReader 渲染是原生崩溃常见来源
+                    runCatching { reader.setOnImageAvailableListener(null, null) }
+                    runCatching { exo?.clearVideoSurface() }
                     runCatching { exo?.release() }
                     runCatching { reader.close() }
                 }
@@ -250,7 +245,16 @@ object VideoThumbLoader {
             try {
                 val server = serverId?.let { serverStore.find(it) }
                 val dataSourceFactory = SchemeDispatchDataSource.factory(app, server)
-                val p = ExoPlayer.Builder(app)
+                // 抽帧软解优先：硬件解码器抽老容器/异常码流可能原生崩进程，
+                // 软解慢一点但只是一帧；无软解时才落回硬解列表
+                val renderersFactory = DefaultRenderersFactory(app)
+                    .setMediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
+                        val infos = MediaCodecUtil.getDecoderInfos(
+                            mimeType, requiresSecure, requiresTunneling
+                        )
+                        infos.sortedBy { if (it.softwareOnly) 0 else 1 }
+                    }
+                val p = ExoPlayer.Builder(app, renderersFactory)
                     .setLooper(playerThread.looper)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
                     .build()

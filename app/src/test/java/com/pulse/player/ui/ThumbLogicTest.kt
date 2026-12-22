@@ -97,6 +97,19 @@ class ThumbLogicTest {
     }
 
     @Test
+    fun `高危抽帧格式判定`() {
+        // 扩展名 / 带 query 的网络 uri / MIME
+        assertEquals(true, ThumbLogic.isRiskyThumbFormat("a/b/movie.flv"))
+        assertEquals(true, ThumbLogic.isRiskyThumbFormat("https://nas/x.rmvb?token=1"))
+        assertEquals(true, ThumbLogic.isRiskyThumbFormat("video/x-flv"))
+        assertEquals(true, ThumbLogic.isRiskyThumbFormat("video/x-ms-wmv"))
+        assertEquals(false, ThumbLogic.isRiskyThumbFormat("movie.mp4"))
+        assertEquals(false, ThumbLogic.isRiskyThumbFormat("video/mp4"))
+        assertEquals(false, ThumbLogic.isRiskyThumbFormat("content://media/external/video/media/123"))
+        assertEquals(false, ThumbLogic.isRiskyThumbFormat(null))
+    }
+
+    @Test
     fun `编号两位数`() {
         assertEquals("01", ThumbLogic.indexLabel(0))
         assertEquals("09", ThumbLogic.indexLabel(8))

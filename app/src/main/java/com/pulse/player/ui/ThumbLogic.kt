@@ -114,6 +114,26 @@ object ThumbLogic {
         return SampledPixels(out, outW, outH)
     }
 
+    /**
+     * 抽帧高危格式：老容器/软解编码（FLV 里的 VP6/HEVC、RMVB、WMV、AVI 等）
+     * 硬件解码器/系统抽帧原生层容易直接崩进程（Java 接不住）。
+     * 缩略图宁可占位也不抽这类；播放仍走软解兜底，不受影响。
+     * 入参可以是文件名、uri 或 MIME。
+     */
+    fun isRiskyThumbFormat(nameOrMime: String?): Boolean {
+        if (nameOrMime.isNullOrBlank()) return false
+        val v = nameOrMime.lowercase()
+        if (v.startsWith("video/")) {
+            return v in setOf(
+                "video/x-flv", "video/x-ms-wmv", "video/x-ms-asf",
+                "video/x-msvideo", "video/vnd.rn-realvideo", "video/x-matroska-flv"
+            )
+        }
+        val path = v.substringBefore('?').substringBefore('#')
+        val ext = path.substringAfterLast('.', "")
+        return ext in setOf("flv", "rmvb", "rm", "wmv", "asf", "avi", "vob", "f4v")
+    }
+
     /** 居中裁剪到目标宽高比，返回 [left, top, width, height] */
     fun centerCrop(srcW: Int, srcH: Int, targetW: Int, targetH: Int): IntArray {
         if (srcW <= 0 || srcH <= 0) return intArrayOf(0, 0, srcW, srcH)

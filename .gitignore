@@ -12,3 +12,8 @@ app/build
 # 构建产物 APK 不入库
 *.apk
 
+
+# CI 解码出的签名密钥不入库
+ci-release.keystore
+*.p12
+*.keystore

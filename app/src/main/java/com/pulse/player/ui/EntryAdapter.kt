@@ -74,12 +74,20 @@ class EntryAdapter(
     private fun iconOf(entry: MediaEntry): Int =
         if (entry.isDirectory) R.drawable.ic_folder else R.drawable.ic_movie
 
+    // 颜色只有两种，缓存 ColorStateList，避免每次 bind 分配+查资源
+    private var folderTint: ColorStateList? = null
+    private var fileTint: ColorStateList? = null
+
     private fun colorOf(entry: MediaEntry, holder: RecyclerView.ViewHolder): ColorStateList {
+        val cached = if (entry.isDirectory) folderTint else fileTint
+        if (cached != null) return cached
         val color = ContextCompat.getColor(
             holder.itemView.context,
             if (entry.isDirectory) R.color.accent_teal else R.color.accent
         )
-        return ColorStateList.valueOf(color)
+        return ColorStateList.valueOf(color).also {
+            if (entry.isDirectory) folderTint = it else fileTint = it
+        }
     }
 
     inner class ListHolder(

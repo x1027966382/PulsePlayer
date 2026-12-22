@@ -246,13 +246,22 @@ gradle wrapper --gradle-version 8.7     # 本机有 gradle 就一行搞定
 | Material Components | 1.12.0 | 界面 |
 | desugar_jdk_libs | 2.0.4 | 让 jcifs-ng 的 java.time 等跑在 API 24 |
 
+## 构建与发布（v3.13 工程化）
+
+- `./gradlew assembleRelease` 本地构建；无签名密钥时回退 debug 签名（不可覆盖正式版）
+- 固定签名：`ci-keystore.p12.b64` 为密码加密的 PKCS12，密码只放 GitHub Secrets
+  （`CI_KEYSTORE_PASSWORD` / `CI_KEY_PASSWORD`，alias `pulseplayer`）；
+  证书 SHA-256 指纹 `1F:A7:63:19:0E:E7:2B:BC:06:F0:CA:E5:66:43:33:BD:BD:DA:D4:8B:D8:27:32:52:3B:A3:1E:85:27:C3:BA:8B`
+- CI：`.github/workflows/build.yml` 手动触发或推 `v*` tag，构建后校验签名指纹并发布 Release
+- v3.13 起固定签名，首次安装需卸载旧版；之后可覆盖升级
+
 ## 已知限制 / 说明
 
 - 允许了明文 HTTP（`usesCleartextTraffic`）：局域网 WebDAV 多数是 http，不开连不上；介意的话可以换 network_security_config 只对指定域放行
-- 服务器密码明文存在应用私有目录；要更安全可换 `EncryptedSharedPreferences`
+- 服务器密码用 `EncryptedSharedPreferences` 加密存储（v3.13 起，旧明文自动迁移后删除）；`allowBackup=false`，备份不带出配置
 - 网络缩略图要为每个视频临时拉一小段流并解码一帧，弱网/大目录会慢；设置里可关「网络视频生成缩略图」，本地缩略图不受影响
 - 缩略图取的是约 1/8 时长处的一帧，不是服务端预览图；磁盘缓存上限 600 张，超出按时间淘汰
-- 投屏还没做：接 Google Cast / DLNA，`PlayerView` 换 cast 上下文即可
+- 投屏已支持 DLNA（SSDP 发现 + SOAP 推送 + 本地代理）；Google Cast 未接
 - AVI / RMVB 这类老容器 ExoPlayer 没有解封装器，只能转码后再播；「播放转码」是**转封装（remux）**，不会补齐缺失的 Extractor，也不重新编码
 - 无索引 FLV 的快进是「插值估算 + 就近关键帧」，落点会停在目标时间附近的关键帧（通常 0~几秒），不是逐帧精确；每次定位要重建一次 MediaSource，弱网下重新缓冲可能要几秒
 - 转封装流会丢掉 `onMetaData` 脚本 tag（里面的旧索引偏移已失效），所以切到该流后播放器自身的 `duration` 是未知的；页面用自建索引的时长，若 FLV 元数据乱写，会在设置页调试日志里留下 `[REMUX]` 记录，可点「转码 / 原生」胶囊对比

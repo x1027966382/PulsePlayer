@@ -423,9 +423,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 按目录分组，空目录名算作存储根目录 */
-    private fun folderGroups(videos: List<MediaEntry>): Map<String, List<MediaEntry>> =
-        videos.groupBy { it.folder }
+    // 文件夹分组缓存：localVideos 不变时复用，避免每次 render 重复 groupBy 全库
+    private var cachedGroupsFor: List<MediaEntry>? = null
+    private var cachedGroups: Map<String, List<MediaEntry>> = emptyMap()
+
+    private fun folderGroups(videos: List<MediaEntry>): Map<String, List<MediaEntry>> {
+        if (cachedGroupsFor === videos) return cachedGroups
+        return videos.groupBy { it.folder }.also {
+            cachedGroupsFor = videos
+            cachedGroups = it
+        }
+    }
 
     private fun folderLabel(key: String): String = when {
         key == FOLDER_ALL -> getString(R.string.all_videos)

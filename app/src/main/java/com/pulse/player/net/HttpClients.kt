@@ -87,7 +87,7 @@ object HttpClients {
 
         if (server.https && server.allowInsecure) {
             builder = builder
-                .sslSocketFactory(trustAllFactory(), trustAllManager)
+                .sslSocketFactory(trustAllFactory, trustAllManager)
                 .hostnameVerifier { _, _ -> true }
         }
 
@@ -102,9 +102,9 @@ object HttpClients {
     }
 
     @SuppressLint("TrustAllX509TrustManager")
-    private fun trustAllFactory(): javax.net.ssl.SSLSocketFactory {
+    private val trustAllFactory: javax.net.ssl.SSLSocketFactory by lazy {
         val context = SSLContext.getInstance("TLS")
         context.init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())
-        return context.socketFactory
+        context.socketFactory
     }
 }

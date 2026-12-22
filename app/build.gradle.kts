@@ -11,12 +11,39 @@ android {
         applicationId = "com.pulse.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 20
-        versionName = "3.12"
+        versionCode = 21
+        versionName = "3.13"
+    }
+
+    // 固定签名：密钥文件由 CI 从 ci-keystore.p12.b64（密码加密的 PKCS12，可公开）
+    // 解码到仓库根目录，密码只从 Secrets 环境变量读取，不写死在仓库。
+    // 没有密钥文件时 release 回退 debug 签名，保证本地能构建（不可覆盖正式版）；
+    // CI 环境缺密钥直接报错，避免发出 debug 签名的包。
+    val ciKeystorePath = System.getenv("CI_KEYSTORE_PATH")
+    val ciKeystoreFile = when {
+        ciKeystorePath != null && rootProject.file(ciKeystorePath).exists() -> rootProject.file(ciKeystorePath)
+        ciKeystorePath != null && file(ciKeystorePath).exists() -> file(ciKeystorePath)
+        ciKeystorePath != null -> throw GradleException("CI_KEYSTORE_PATH=$ciKeystorePath not found (checked repo root and app/)")
+        rootProject.file("ci-release.keystore").exists() -> rootProject.file("ci-release.keystore")
+        else -> file("ci-release.keystore")
+    }
+    signingConfigs {
+        create("ciRelease") {
+            storeFile = ciKeystoreFile
+            storeType = "PKCS12"
+            storePassword = System.getenv("CI_KEYSTORE_PASSWORD") ?: ""
+            keyAlias = System.getenv("CI_KEY_ALIAS") ?: "pulseplayer"
+            keyPassword = System.getenv("CI_KEY_PASSWORD") ?: ""
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = when {
+                ciKeystoreFile.exists() -> signingConfigs.getByName("ciRelease")
+                System.getenv("CI") == "true" -> throw GradleException("CI signing keystore missing: ${ciKeystoreFile.absolutePath}")
+                else -> signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -76,4 +103,8 @@ dependencies {
     implementation("org.slf4j:slf4j-nop:1.7.36")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // 服务器密码加密存储（EncryptedSharedPreferences，Keystore 托管主密钥）
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    testImplementation("junit:junit:4.13.2")
 }

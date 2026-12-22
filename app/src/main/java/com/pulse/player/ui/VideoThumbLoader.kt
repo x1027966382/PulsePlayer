@@ -63,6 +63,8 @@ object VideoThumbLoader {
     private val playerThread = HandlerThread("pulse-thumb-player").apply { start() }
     private val playerHandler = Handler(playerThread.looper)
     private val failed = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    /** 在途去重：快速滚动时同一 uri 只排一个任务，避免单线程队列被重复请求堵死 */
+    private val inFlight = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     @Synchronized
     fun init(context: Context) {
@@ -101,16 +103,21 @@ object VideoThumbLoader {
         thumb.visibility = View.GONE
         icon.visibility = View.VISIBLE
         if (failed.contains(uri)) return
+        if (!inFlight.add(uri)) return
 
         worker.execute {
-            // 每次任务都重新查一遍磁盘，快速滚动时的重复请求能直接命中
-            val bitmap = memory.get(uri) ?: readDisk(uri) ?: generate(uri, serverId)
-            if (bitmap != null) {
-                memory.put(uri, bitmap)
-                writeDisk(uri, bitmap)
-                main.post { show(thumb, icon, uri, bitmap) }
-            } else {
-                failed.add(uri)
+            try {
+                val bitmap = memory.get(uri) ?: readDisk(uri) ?: generate(uri, serverId)
+                if (bitmap != null) {
+                    memory.put(uri, bitmap)
+                    writeDisk(uri, bitmap)
+                    main.post { show(thumb, icon, uri, bitmap) }
+                } else {
+                    // 失败集合设上限，防止长会话无限增长；满了清掉重来（可重试）
+                    synchronized(failed) { if (failed.size >= 512) failed.clear(); failed.add(uri) }
+                }
+            } finally {
+                inFlight.remove(uri)
             }
         }
     }
@@ -155,7 +162,15 @@ object VideoThumbLoader {
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
             val at = if (duration > 3_000) duration * 1000L / 10 else 1_000L
-            retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val frame = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            // 原始帧可能是 4K 全尺寸，只需 320 宽缩略图，缩放后回收原图省内存
+            if (frame == null || frame.width <= W) frame else {
+                val scaled = Bitmap.createScaledBitmap(
+                    frame, W, (frame.height * W / frame.width).coerceAtLeast(1), true
+                )
+                if (scaled !== frame) frame.recycle()
+                scaled
+            }
         } finally {
             runCatching { retriever.release() }
         }
@@ -245,13 +260,17 @@ object VideoThumbLoader {
         buffer.rewind()
         padded.copyPixelsFromBuffer(buffer)
         return if (padding <= 0) padded else Bitmap.createBitmap(padded, 0, 0, W, H)
+            .also { if (it !== padded) padded.recycle() }
     }
 
     private fun fileOf(uri: String): File = File(disk, key(uri) + ".jpg")
 
     private fun readDisk(uri: String): Bitmap? = runCatching {
         val f = fileOf(uri)
-        if (!f.isFile) null else BitmapFactory.decodeFile(f.absolutePath)
+        if (!f.isFile) null else BitmapFactory.decodeFile(
+            f.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = 1 }
+        )
     }.getOrNull()
 
     private fun writeDisk(uri: String, bitmap: Bitmap) = runCatching {

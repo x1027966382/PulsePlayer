@@ -1053,10 +1053,7 @@ class PlayerActivity : AppCompatActivity() {
         return DEFAULT_SPEED
     }
 
-    private fun formatSpeed(value: Float): String {
-        val text = if (value % 1f == 0f) value.toInt().toString() else value.toString()
-        return "${text}x"
-    }
+    private fun formatSpeed(value: Float): String = PlayerFormat.formatSpeed(value)
 
     private fun toggleSpeedPanel() {
         if (locked) return
@@ -1308,14 +1305,7 @@ class PlayerActivity : AppCompatActivity() {
         else -> format.sampleMimeType?.substringAfter('/')?.uppercase() ?: "未知"
     }
 
-    private fun containerLabel(mime: String): String = when {
-        mime.contains("mp4", true) -> "MP4"
-        mime.contains("matroska", true) -> "MKV / WebM"
-        mime.contains("mpegts", true) -> "MPEG-TS"
-        mime.contains("webm", true) -> "WebM"
-        mime.contains("mp2t", true) -> "MPEG-TS"
-        else -> mime.substringAfter('/').uppercase()
-    }
+    private fun containerLabel(mime: String): String = PlayerFormat.containerLabel(mime)
 
     private fun colorLabel(format: Format): String {
         val info = format.colorInfo ?: return "SDR · BT.709"
@@ -1332,19 +1322,9 @@ class PlayerActivity : AppCompatActivity() {
         return if (space.isBlank()) hdr else "$hdr · $space"
     }
 
-    private fun channelLabel(count: Int): String = when (count) {
-        1 -> "单声道"
-        2 -> "立体声"
-        6 -> "5.1 声道"
-        8 -> "7.1 声道"
-        else -> "$count 声道"
-    }
+    private fun channelLabel(count: Int): String = PlayerFormat.channelLabel(count)
 
-    private fun bitrateLabel(bps: Int): String = if (bps >= 1_000_000) {
-        "%.2f Mbps".format(bps / 1_000_000f)
-    } else {
-        "%d kbps".format(bps / 1000)
-    }
+    private fun bitrateLabel(bps: Int): String = PlayerFormat.bitrateLabel(bps)
 
     // ------------------------------------------------------------ 顶栏 / 系统栏动画
 
@@ -1575,14 +1555,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun dpf(value: Float): Float = value * resources.displayMetrics.density
 
-    private fun formatTime(ms: Long): String {
-        if (ms <= 0) return "0:00"
-        val total = (ms / 1000).toInt()
-        val h = total / 3600
-        val m = (total % 3600) / 60
-        val s = total % 60
-        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-    }
+    private fun formatTime(ms: Long): String = PlayerFormat.formatTime(ms)
 
     // ------------------------------------------------------------ A-B 片段循环
 

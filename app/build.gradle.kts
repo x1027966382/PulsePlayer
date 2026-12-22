@@ -11,8 +11,8 @@ android {
         applicationId = "com.pulse.player"
         minSdk = 26 // libmpv 软解兜底要求 API 26+
         targetSdk = 34
-        versionCode = 25
-        versionName = "3.17"
+        versionCode = 26
+        versionName = "3.18"
         // libmpv 只带 arm64
         ndk { abiFilters += listOf("arm64-v8a") }
     }

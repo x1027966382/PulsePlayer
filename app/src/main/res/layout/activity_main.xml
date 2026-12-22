@@ -89,6 +89,15 @@
         android:textSize="12sp"
         tools:text="本机 12 个视频 · 2 台网络存储" />
 
+    <!-- Hero 折叠容器：billboard + 最近播放，高度/透明度随列表滚动位置同步插值 -->
+    <LinearLayout
+        android:id="@+id/heroContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:clipChildren="true"
+        android:clipToPadding="true"
+        android:orientation="vertical">
+
     <!-- Billboard：上次没看完的一键续播，大图 + 左下标题 + 铜色进度线 -->
     <FrameLayout
         android:id="@+id/continueRow"
@@ -201,6 +210,8 @@
             android:paddingStart="20dp"
             android:paddingEnd="6dp"
             android:scrollbars="none" />
+    </LinearLayout>
+
     </LinearLayout>
 
     <!-- 本地 / 网络：文字标签 + 铜色下划线 -->

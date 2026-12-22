@@ -39,6 +39,7 @@ import com.pulse.player.net.WebDavClient
 import com.pulse.player.player.PlayerActivity
 import com.google.android.material.divider.MaterialDividerItemDecoration
 import com.pulse.player.ui.EntryAdapter
+import com.pulse.player.ui.HeroCollapseLogic
 import com.pulse.player.ui.VideoThumbLoader
 import com.pulse.player.ui.RecentAdapter
 import com.pulse.player.ui.ServerAdapter
@@ -73,16 +74,68 @@ class MainActivity : AppCompatActivity() {
     /** 继续播放的目标（最近一条没看完的记录） */
     private var continueTarget: RecentItem? = null
 
-    /** 首页顶部 billboard/最近是否因列表滚动被折叠（列表只露一截的问题） */
-    private var heroCollapsed = false
+    /**
+     * 首页 hero（billboard+最近）折叠：只看列表滚动位置，与速度无关。
+     * 回顶全展开，下滑按位置线性折叠，高度+透明度同步跟手，不跳变。
+     * 旧实现用单次 dy>12 速度阈值：慢滑不触发、快滑才触发，
+     * 慢慢滑回顶部最近播放不出现——已废弃。
+     */
     private var wantRecent = false
     private var wantContinue = false
+    private var heroFullHeight = 0
+    private var heroFraction = 1f
 
     private fun applyHeroVisibility() {
-        binding.recentBlock.visibility =
-            if (wantRecent && !heroCollapsed) View.VISIBLE else View.GONE
-        binding.continueRow.visibility =
-            if (wantContinue && !heroCollapsed) View.VISIBLE else View.GONE
+        binding.recentBlock.visibility = if (wantRecent) View.VISIBLE else View.GONE
+        binding.continueRow.visibility = if (wantContinue) View.VISIBLE else View.GONE
+        // 内容构成变了，全高失效重测；按当前滚动位置重新定比例
+        heroFullHeight = 0
+        binding.heroContainer.post { updateHeroForScroll() }
+    }
+
+    private fun measureHeroFullHeight(): Int {
+        if (!wantRecent && !wantContinue) return 0
+        if (heroFullHeight > 0) return heroFullHeight
+        val container = binding.heroContainer
+        val width = binding.root.width.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        val lp = container.layoutParams
+        val oldHeight = lp.height
+        lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        container.layoutParams = lp
+        container.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        heroFullHeight = container.measuredHeight
+        lp.height = oldHeight
+        container.layoutParams = lp
+        return heroFullHeight
+    }
+
+    /** 按列表当前滚动位置定 hero 展开比例（慢滑快滑一致）。 */
+    private fun updateHeroForScroll() {
+        val container = binding.heroContainer
+        if (!wantRecent && !wantContinue) {
+            if (container.visibility != View.GONE) container.visibility = View.GONE
+            return
+        }
+        val full = measureHeroFullHeight()
+        if (full <= 0) return
+        val offset = binding.rvEntries.computeVerticalScrollOffset()
+        val fraction = HeroCollapseLogic.fraction(
+            offset, HeroCollapseLogic.collapseDistance(full)
+        )
+        if (fraction == heroFraction && container.visibility == View.VISIBLE) return
+        heroFraction = fraction
+        container.visibility = View.VISIBLE
+        val lp = container.layoutParams
+        lp.height = HeroCollapseLogic.heightFor(full, fraction)
+        container.layoutParams = lp
+        container.alpha = fraction
+        // 折叠过半后不再接收点击，避免半截 billboard 误触
+        container.isClickable = fraction > 0.5f
+        binding.continueRow.isClickable = fraction > 0.5f
     }
 
     /** 本机全部视频（带 folder），以及当前在看的本地文件夹；null = 文件夹总览 */
@@ -138,17 +191,14 @@ class MainActivity : AppCompatActivity() {
                     isLastItemDecorated = false
                 }
             addItemDecoration(hairlineDecoration!!)
+            // 文件列表不要条目动画：提交/过滤时动画与滚动打架、位置跳变
+            itemAnimator = null
             addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
                 override fun onScrolled(
                     rv: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int
                 ) {
-                    if (dy > 12 && !heroCollapsed && rv.canScrollVertically(-1)) {
-                        heroCollapsed = true
-                        applyHeroVisibility()
-                    } else if (dy < -12 && heroCollapsed && !rv.canScrollVertically(-1)) {
-                        heroCollapsed = false
-                        applyHeroVisibility()
-                    }
+                    // 只看位置不看 dy 速度：慢滑快滑、回顶展开行为一致
+                    updateHeroForScroll()
                 }
             })
         }
@@ -156,6 +206,8 @@ class MainActivity : AppCompatActivity() {
             layoutManager = LinearLayoutManager(this@MainActivity, LinearLayoutManager.HORIZONTAL, false)
             adapter = recentAdapter
             setHasFixedSize(true)
+            itemAnimator = null
+            isNestedScrollingEnabled = false
         }
 
         binding.tabLocal.setOnClickListener { if (networkTab) selectTab(false) }
@@ -360,6 +412,7 @@ class MainActivity : AppCompatActivity() {
             pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
         )
         entryAdapter.submitEntries(sorted)
+        binding.rvEntries.post { updateHeroForScroll() }
         val isEmpty = sorted.isEmpty()
         binding.emptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
         if (isEmpty) {

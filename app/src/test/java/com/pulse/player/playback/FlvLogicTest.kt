@@ -1,7 +1,9 @@
 package com.pulse.player.playback
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FlvLogicTest {
@@ -32,5 +34,22 @@ class FlvLogicTest {
         val capped = FlvLogic.mergeKnown(emptyList(), (1..600).map { a(it * 1000L, it * 10L) }, cap = 512)
         assertEquals(512, capped.size)
         assertEquals(600_000L, capped.last().timeMs)
+    }
+
+    @Test fun staleLocateDiscarded() {
+        // 220s 定位后又定位 98s：旧代际作废，最新代际有效
+        assertTrue(FlvLogic.isStaleLocate(1L, 2L))
+        assertFalse(FlvLogic.isStaleLocate(2L, 2L))
+    }
+
+    @Test fun retryOnlyOnceOnInterruptOr401() {
+        // 中断/401 首次失败重试一次
+        assertTrue(FlvLogic.shouldRetryLocate(0, interrupted = true, authRejected = false, cancelled = false))
+        assertTrue(FlvLogic.shouldRetryLocate(0, interrupted = false, authRejected = true, cancelled = false))
+        // 第二次仍失败不重试（保持原位）
+        assertFalse(FlvLogic.shouldRetryLocate(1, interrupted = true, authRejected = false, cancelled = false))
+        // 引擎已 shutdown 不重试；普通失败不重试
+        assertFalse(FlvLogic.shouldRetryLocate(0, interrupted = true, authRejected = false, cancelled = true))
+        assertFalse(FlvLogic.shouldRetryLocate(0, interrupted = false, authRejected = false, cancelled = false))
     }
 }

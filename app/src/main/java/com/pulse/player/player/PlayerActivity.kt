@@ -38,15 +38,12 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.VideoSize
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -124,6 +121,7 @@ class PlayerActivity : AppCompatActivity() {
     /** 面板（倍速 / 参数）是否展开，控制栏联动时要跳过 */
     private var panelsOpen = false
     private var topBarShown = true
+    private var immersive = true // 默认沉浸式全屏，横竖屏一致
 
     /** 实时读取速率与丢帧统计，由 AnalyticsListener 更新 */
     private var readBps = 0L
@@ -148,8 +146,6 @@ class PlayerActivity : AppCompatActivity() {
     private var remuxSubtitle: MediaItem.SubtitleConfiguration? = null
     private var isFlvFile = false
     private var softDecodeFallbackTried = false
-    private var videoPixelWidth = 0
-    private var videoPixelHeight = 0
     /** 播放器当前挂的是 FlvRemuxDataSource 输出的流（首帧挂的是原生流） */
     private var remuxStreamActive = false
 
@@ -339,10 +335,13 @@ class PlayerActivity : AppCompatActivity() {
         binding.rowSleep.setOnClickListener { showSleepDialog() }
         binding.rowAudio.setOnClickListener { showAudioTrackDialog() }
         binding.rowSubtitle.setOnClickListener { showSubtitleTrackDialog() }
-        binding.btnRotate.setOnClickListener {
+        // 全屏键：点按切换沉浸式全屏（竖屏也生效）；长按旋转横竖屏
+        binding.btnRotate.setOnClickListener { toggleFullscreen() }
+        binding.btnRotate.setOnLongClickListener {
             val toLandscape = !isLandscape()
             toggleOrientation()
             showIndicator(if (toLandscape) "已转到横屏" else "已转到竖屏")
+            true
         }
         binding.btnOutput.setOnClickListener {
             val info = AudioRoute.read(this)
@@ -416,6 +415,7 @@ class PlayerActivity : AppCompatActivity() {
         // 画中画时只留视频画面
         binding.topGroup.visibility = if (isInPiP) View.GONE else View.VISIBLE
         binding.scrimTop.visibility = if (isInPiP) View.GONE else View.VISIBLE
+        binding.scrimBottom.visibility = if (isInPiP) View.GONE else View.VISIBLE
         binding.tvIndicator.visibility = View.GONE
         binding.lockOverlay.visibility = View.GONE
         if (isInPiP) binding.seekOverlay.visibility = View.GONE
@@ -545,20 +545,6 @@ class PlayerActivity : AppCompatActivity() {
                     DebugLog.log("UI", "播放错误 code=${error.errorCode}：${error.message}")
                     showIndicator("播放失败")
                 }
-            }
-
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                // 旋转 90/270 的视频宽高互换；非方形像素按 pixelWidthHeightRatio 折算显示宽
-                val rotated = videoSize.unappliedRotationDegrees % 180 != 0
-                val ratio = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
-                if (rotated) {
-                    videoPixelWidth = videoSize.height
-                    videoPixelHeight = (videoSize.width * ratio).toInt()
-                } else {
-                    videoPixelWidth = (videoSize.width * ratio).toInt()
-                    videoPixelHeight = videoSize.height
-                }
-                applyAdaptiveLayout()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -802,6 +788,11 @@ class PlayerActivity : AppCompatActivity() {
         engine.locateAsync(target) { start ->
             seekHandler.post {
                 if (generation != seekGeneration || remux !== engine || player == null) return@post
+                if (start == null) {
+                    // 定位失败保持原位继续播，不重建流、不退回开头
+                    showIndicator(getString(R.string.seek_failed_keep))
+                    return@post
+                }
                 applyRemuxStart(start)
                 showIndicator(getString(R.string.seek_located, formatTime(start.timeMs)))
             }
@@ -1421,44 +1412,38 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
-     * 自适应竖屏：竖屏+适应模式时视频区按宽度适配、控制区移到视频下方不遮挡；
-     * 横屏或填充/拉伸时全屏叠加（原行为）。比例模式与自适应不冲突。
+     * 全屏布局（横竖屏一致）：视频区占满整个屏幕，画面由 PlayerView
+     * 按宽高比完整适配居中（竖版占满、横版占满宽垂直居中，不拉伸不裁切）；
+     * 控制区浮层叠加在画面下方并自动隐藏，不再预留高度把视频压小留黑。
      */
     private fun applyAdaptiveLayout() {
-        val portrait = !isLandscape()
-        val fit = binding.playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT
         val metrics = resources.displayMetrics
         val pvParams = binding.playerView.layoutParams as FrameLayout.LayoutParams
-        val seekParams = binding.seekOverlay.layoutParams as FrameLayout.LayoutParams
-        if (portrait && fit) {
-            // 竖屏自适应：视频区按宽高比完整适配（不拉伸不裁切），
-            // 在「顶栏下沿 ~ 控制区上沿」之间居中，控制区紧贴视频下方，
-            // 不再沉到屏幕底部与画面脱节留大片黑。
-            val reserve = (220 * metrics.density).toInt()
-            val availH = (metrics.heightPixels - reserve).coerceAtLeast(metrics.heightPixels / 3)
-            val (w, h) = AdaptiveLayoutLogic.fitSize(
-                metrics.widthPixels, availH, videoPixelWidth, videoPixelHeight
-            )
-            pvParams.width = w
-            pvParams.height = h
-            pvParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            pvParams.topMargin = ((availH - h) / 2).coerceAtLeast(0)
-            seekParams.gravity = Gravity.TOP
-            seekParams.topMargin = pvParams.topMargin + h + (12 * metrics.density).toInt()
-            seekParams.bottomMargin = 0
-            binding.scrimBottom.visibility = View.GONE
-        } else {
-            pvParams.width = FrameLayout.LayoutParams.MATCH_PARENT
-            pvParams.height = FrameLayout.LayoutParams.MATCH_PARENT
-            pvParams.gravity = Gravity.TOP
-            pvParams.topMargin = 0
-            seekParams.gravity = Gravity.BOTTOM
-            seekParams.topMargin = 0
-            seekParams.bottomMargin = (14 * metrics.density).toInt()
-            binding.scrimBottom.visibility = View.VISIBLE
-        }
+        pvParams.width = FrameLayout.LayoutParams.MATCH_PARENT
+        pvParams.height = FrameLayout.LayoutParams.MATCH_PARENT
+        pvParams.gravity = Gravity.CENTER
+        pvParams.topMargin = 0
         binding.playerView.layoutParams = pvParams
+        val seekParams = binding.seekOverlay.layoutParams as FrameLayout.LayoutParams
+        seekParams.gravity = Gravity.BOTTOM
+        seekParams.topMargin = 0
+        seekParams.bottomMargin = (14 * metrics.density).toInt()
         binding.seekOverlay.layoutParams = seekParams
+        binding.scrimBottom.visibility = View.VISIBLE
+    }
+
+    /** 全屏键：切换沉浸式（隐藏/显示状态栏与导航栏），竖屏同样生效。 */
+    private fun toggleFullscreen() {
+        immersive = !immersive
+        ImmersiveFullscreen.apply(this, binding.root, immersive)
+        showIndicator(if (immersive) "全屏" else "退出全屏")
+        if (immersive) binding.playerView.showController() else showTopBar(true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 对话框/系统手势后焦点回来，恢复沉浸式，避免系统栏赖着不走
+        if (hasFocus && immersive) ImmersiveFullscreen.apply(this, binding.root, true)
     }
 
     private fun isLandscape(): Boolean =
@@ -1644,11 +1629,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun hideSystemBars() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        val controller = WindowInsetsControllerCompat(window, binding.root)
-        controller.hide(WindowInsetsCompat.Type.systemBars())
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        immersive = true
+        ImmersiveFullscreen.apply(this, binding.root, true)
     }
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()

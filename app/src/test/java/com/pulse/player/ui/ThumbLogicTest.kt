@@ -110,6 +110,28 @@ class ThumbLogicTest {
     }
 
     @Test
+    fun `远程抽帧白名单`() {
+        // 白名单内主流容器（含带 query 的 WebDAV uri、大小写）
+        assertEquals(true, ThumbLogic.isRemoteThumbAllowed("https://nas/dav/movie.mp4"))
+        assertEquals(true, ThumbLogic.isRemoteThumbAllowed("smb://nas/share/A.MKV"))
+        assertEquals(true, ThumbLogic.isRemoteThumbAllowed("https://nas/x.webm?token=1"))
+        assertEquals(true, ThumbLogic.isRemoteThumbAllowed("https://nas/x.ts"))
+        assertEquals(true, ThumbLogic.isRemoteThumbAllowed("https://nas/x.mov"))
+        // 老容器一律占位：抖音直播 FLV 真机原生崩实证
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed(
+            "https://webdav.xiaoxiubo.cn:5006/bililivego/x/%5B2026-12-17%5D.flv"))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed("https://nas/x.f4v"))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed("https://nas/x.rmvb"))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed("https://nas/x.wmv"))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed("https://nas/x.avi"))
+        // 未知/无扩展名占位
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed("https://nas/dav/stream"))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed("https://nas/x.xyz"))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed(null))
+        assertEquals(false, ThumbLogic.isRemoteThumbAllowed(""))
+    }
+
+    @Test
     fun `编号两位数`() {
         assertEquals("01", ThumbLogic.indexLabel(0))
         assertEquals("09", ThumbLogic.indexLabel(8))

@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Rational
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowManager
@@ -21,6 +22,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.pulse.player.R
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.PlaybackStore
@@ -58,6 +61,8 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var fileLoaded = false
     private var seeking = false
     private var locked = false
+    private var immersive = true // 默认沉浸式全屏，横竖屏一致
+    private var controlsShown = true
     private var speedIndex = 1
     private val speeds = doubleArrayOf(0.5, 1.0, 1.25, 1.5, 2.0)
     private val handler = Handler(Looper.getMainLooper())
@@ -106,6 +111,16 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         serverStore = ServerStore(this)
         playbackStore = PlaybackStore(this)
         if (settings.keepScreenOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ImmersiveFullscreen.apply(this, binding.root, true)
+        applyCutoutPadding()
+        // 点画面切换控制浮层显隐（与主播放页一致），显示后自动隐藏
+        binding.mpvSurface.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_UP && !locked && !panelsOpen()) {
+                if (controlsShown) hideControls() else showControls()
+            }
+            true
+        }
+        scheduleHideControls()
 
         playlistUris = intent.getStringArrayListExtra(EXTRA_URIS).orEmpty()
         playlistTitles = intent.getStringArrayListExtra(EXTRA_TITLES).orEmpty()
@@ -178,7 +193,16 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.btnMpvLock.setOnClickListener { setLocked(true) }
         binding.btnMpvUnlock.setOnClickListener { setLocked(false) }
         binding.btnMpvPip.setOnClickListener { enterPip() }
-        binding.btnMpvRotate.setOnClickListener { toggleOrientation() }
+        // 全屏键：点按切换沉浸式全屏（竖屏也生效）；长按旋转横竖屏
+        binding.btnMpvRotate.setOnClickListener { toggleFullscreen() }
+        binding.btnMpvRotate.setOnLongClickListener {
+            toggleOrientation()
+            showIndicator(
+                if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+                    "已转到竖屏" else "已转到横屏"
+            )
+            true
+        }
         binding.mpvPanelsScrim.setOnClickListener { closePanels() }
         binding.btnMpvStats.setOnClickListener { showStats() }
         binding.btnMpvAb.setOnClickListener { toggleAbLoop() }
@@ -199,9 +223,10 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.btnMpvAbLoop.setOnClickListener { toggleAbLoop() }
         binding.mpvSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = Unit
-            override fun onStartTrackingTouch(seekBar: SeekBar?) { seeking = true }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) { seeking = true; cancelHideControls() }
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 seeking = false
+                scheduleHideControls()
                 val duration = mpv?.getPropertyDouble("duration") ?: return
                 if (duration > 0 && seekBar != null) {
                     mpv?.command(arrayOf("seek", (duration * seekBar.progress / 1000.0).toString(), "absolute"))
@@ -275,6 +300,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         binding.mpvPanelsScrim.visibility = View.VISIBLE
         binding.mpvPlaylistPanel.visibility = View.VISIBLE
+        cancelHideControls()
     }
 
     private fun toggleMorePanel() {
@@ -282,12 +308,18 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         closePanels()
         binding.mpvPanelsScrim.visibility = View.VISIBLE
         binding.mpvMorePanel.visibility = View.VISIBLE
+        cancelHideControls()
     }
+
+    private fun panelsOpen(): Boolean =
+        binding.mpvPlaylistPanel.visibility == View.VISIBLE ||
+            binding.mpvMorePanel.visibility == View.VISIBLE
 
     private fun closePanels() {
         binding.mpvPlaylistPanel.visibility = View.GONE
         binding.mpvMorePanel.visibility = View.GONE
         binding.mpvPanelsScrim.visibility = View.GONE
+        scheduleHideControls()
     }
 
     // ------------------------------------------------------------ 播放控制
@@ -537,9 +569,92 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun setLocked(value: Boolean) {
         locked = value
         binding.mpvLockOverlay.visibility = if (value) View.VISIBLE else View.GONE
-        binding.mpvTopBar.visibility = if (value) View.GONE else View.VISIBLE
-        binding.mpvControls.visibility = if (value) View.GONE else View.VISIBLE
-        if (value) closePanels()
+        if (value) {
+            cancelHideControls()
+            controlsShown = false
+            binding.mpvTopBar.visibility = View.GONE
+            binding.mpvControls.visibility = View.GONE
+            binding.mpvScrimTop.visibility = View.GONE
+            binding.mpvScrimBottom.visibility = View.GONE
+            closePanels()
+        } else {
+            showControls()
+        }
+    }
+
+    // ------------------------------------------------------------ 控制浮层 / 全屏
+
+    private val hideControlsRunnable = Runnable { if (!locked && !panelsOpen() && !seeking) hideControls() }
+
+    private fun scheduleHideControls() {
+        cancelHideControls()
+        if (controlsShown && !locked && !panelsOpen()) {
+            handler.postDelayed(hideControlsRunnable, 3500L)
+        }
+    }
+
+    private fun cancelHideControls() = handler.removeCallbacks(hideControlsRunnable)
+
+    private fun showControls() {
+        controlsShown = true
+        binding.mpvTopBar.visibility = View.VISIBLE
+        binding.mpvControls.visibility = View.VISIBLE
+        binding.mpvScrimTop.visibility = View.VISIBLE
+        binding.mpvScrimBottom.visibility = View.VISIBLE
+        scheduleHideControls()
+    }
+
+    private fun hideControls() {
+        controlsShown = false
+        cancelHideControls()
+        binding.mpvTopBar.visibility = View.GONE
+        binding.mpvControls.visibility = View.GONE
+        binding.mpvScrimTop.visibility = View.GONE
+        binding.mpvScrimBottom.visibility = View.GONE
+    }
+
+    /** 任意触摸都重置自动隐藏计时（拖进度/开面板时除外，由各自逻辑接管）。 */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && controlsShown) scheduleHideControls()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    /** 全屏键：切换沉浸式（隐藏/显示状态栏与导航栏），竖屏同样生效。 */
+    private fun toggleFullscreen() {
+        immersive = !immersive
+        ImmersiveFullscreen.apply(this, binding.root, immersive)
+        showIndicator(if (immersive) "全屏" else "退出全屏")
+        showControls()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && immersive) ImmersiveFullscreen.apply(this, binding.root, true)
+    }
+
+    /** 刘海屏上把顶栏往下让一点，别压在摄像头下面 */
+    private fun applyCutoutPadding() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.mpvTopBar) { view, insets ->
+            val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val density = resources.displayMetrics.density
+            view.setPadding(
+                (10 * density).toInt() + cut.left,
+                (10 * density).toInt() + cut.top,
+                (12 * density).toInt() + cut.right,
+                view.paddingBottom
+            )
+            insets
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPiP: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPiP, newConfig)
+        if (isInPiP) {
+            closePanels()
+            hideControls()
+        } else if (!locked) {
+            showControls()
+        }
     }
 
     private fun enterPip() {
@@ -594,47 +709,29 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /**
-     * 自适应竖屏：竖屏+适应模式画面按视频宽高比完整适配（不拉伸不裁切），
-     * 居中于控制区上方空间，控制区紧贴画面下方；横屏/填充/拉伸全屏叠加。
+     * 全屏布局（横竖屏一致）：surface 占满整个屏幕，画面由 mpv keepaspect
+     * 按宽高比完整适配居中（竖版占满、横版占满宽垂直居中，不拉伸不裁切）；
+     * 控制区浮层叠加在画面下方并自动隐藏，不再预留高度把画面压小留黑。
+     * surface 尺寸变化由 surfaceChanged 通知 mpv（android-surface-size）。
      */
     private var lastPausedIcon: Boolean? = null
     private var lastPosText: String? = null
     private var lastDurText: String? = null
     private var lastSurfaceKey = ""
     private fun applyAdaptiveSurface(instance: MPVLib) {
-        val portrait = resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
+        if (lastSurfaceKey == "full") return
+        lastSurfaceKey = "full"
         val metrics = resources.displayMetrics
         val params = binding.mpvSurface.layoutParams as FrameLayout.LayoutParams
-        val ctrlParams = binding.mpvControls.layoutParams as FrameLayout.LayoutParams
-        if (portrait && resizeMode == 0) {
-            val vw = instance.getPropertyLong("width")?.toInt() ?: 0
-            val vh = instance.getPropertyLong("height")?.toInt() ?: 0
-            val reserve = (220 * metrics.density).toInt()
-            val availH = (metrics.heightPixels - reserve).coerceAtLeast(metrics.heightPixels / 3)
-            val (w, h) = AdaptiveLayoutLogic.fitSize(metrics.widthPixels, availH, vw, vh)
-            val top = ((availH - h) / 2).coerceAtLeast(0)
-            val key = "p${w}x$h@$top"
-            if (key == lastSurfaceKey) return
-            lastSurfaceKey = key
-            params.width = w
-            params.height = h
-            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            params.topMargin = top
-            ctrlParams.gravity = Gravity.TOP
-            ctrlParams.topMargin = top + h + (12 * metrics.density).toInt()
-            ctrlParams.bottomMargin = 0
-        } else {
-            if (lastSurfaceKey == "full") return
-            lastSurfaceKey = "full"
-            params.width = FrameLayout.LayoutParams.MATCH_PARENT
-            params.height = FrameLayout.LayoutParams.MATCH_PARENT
-            params.gravity = Gravity.TOP
-            params.topMargin = 0
-            ctrlParams.gravity = Gravity.BOTTOM
-            ctrlParams.topMargin = 0
-            ctrlParams.bottomMargin = (14 * metrics.density).toInt()
-        }
+        params.width = FrameLayout.LayoutParams.MATCH_PARENT
+        params.height = FrameLayout.LayoutParams.MATCH_PARENT
+        params.gravity = Gravity.CENTER
+        params.topMargin = 0
         binding.mpvSurface.layoutParams = params
+        val ctrlParams = binding.mpvControls.layoutParams as FrameLayout.LayoutParams
+        ctrlParams.gravity = Gravity.BOTTOM
+        ctrlParams.topMargin = 0
+        ctrlParams.bottomMargin = (14 * metrics.density).toInt()
         binding.mpvControls.layoutParams = ctrlParams
     }
 
@@ -698,6 +795,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
+        cancelHideControls()
         indicatorRunnable?.let { handler.removeCallbacks(it) }
         runCatching { binding.mpvSurface.holder.removeCallback(this) }
         castControl?.stop()

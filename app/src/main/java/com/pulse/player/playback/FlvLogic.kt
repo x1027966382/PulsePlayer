@@ -32,5 +32,17 @@ object FlvLogic {
         return if (merged.size <= cap) merged else merged.takeLast(cap)
     }
 
+    /** 定位任务是否已被更新的定位取代（旧任务直接作废，不读网络不回调） */
+    fun isStaleLocate(taskGeneration: Long, currentGeneration: Long): Boolean =
+        taskGeneration != currentGeneration
+
+    /**
+     * 定位失败是否值得重试一次：中断（InterruptedIOException，上一条流
+     * 关闭/线程中断残留打断本次读取）与瞬时 401（NAS 并发拒绝）都可重试；
+     * 引擎已 shutdown（切视频/退出）不重试；只重试一次防死循环。
+     */
+    fun shouldRetryLocate(attempt: Int, interrupted: Boolean, authRejected: Boolean, cancelled: Boolean): Boolean =
+        attempt == 0 && !cancelled && (interrupted || authRejected)
+
     private const val AFTER_PENALTY_MS = 2_000L
 }

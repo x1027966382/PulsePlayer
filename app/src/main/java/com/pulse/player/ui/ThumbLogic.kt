@@ -134,6 +134,33 @@ object ThumbLogic {
         return ext in setOf("flv", "rmvb", "rm", "wmv", "asf", "avi", "vob", "f4v")
     }
 
+    /**
+     * 远程抽帧白名单：只抽主流安全容器。
+     *
+     * 2026-12-22 真机实证：WebDAV 抖音直播 FLV（HEVC/VP6）走 Media3
+     * 软解优先抽帧仍原生崩进程——软解优先只是排序，无软解时落回硬件
+     * 解码器，老容器+异常码流在硬解原生层直接崩，Java 接不住，
+     * 每个文件要崩一次才进拉黑名单，不可接受。
+     * 因此远程抽帧改白名单：FLV/F4V/RMVB/WMV/AVI 等一律占位，
+     * 无扩展名/未知容器也占位（宁缺毋崩，播放仍走软解兜底不受影响）。
+     * 白名单内再配合 VideoThumbLoader 只选 softwareOnly 解码器，
+     * HEVC 等无软解的编码直接报错退占位，不进硬件解码器。
+     * libmpv 抽帧评估后不采用：mpv-android 官方用 screenshot+swscale
+     * 做通知缩略图（github.com/mpv-android/mpv-android releases），
+     * 但本项目 libmpv 是单例播放页专用，抽帧要另起实例+vo 配置+
+     * 自定义 stream 协议复用，复杂度与原生风险都高于占位；
+     * spool 等项目用 libmpv 软件渲染抽帧的前提是整播放器 mpv 化。
+     */
+    fun isRemoteThumbAllowed(nameOrUri: String?): Boolean {
+        if (nameOrUri.isNullOrBlank()) return false
+        val path = nameOrUri.lowercase().substringBefore('?').substringBefore('#')
+        val ext = path.substringAfterLast('.', "")
+        return ext in setOf(
+            "mp4", "m4v", "mov", "mkv", "webm",
+            "ts", "m2ts", "mts", "mpg", "mpeg", "3gp", "3gpp"
+        )
+    }
+
     /** 居中裁剪到目标宽高比，返回 [left, top, width, height] */
     fun centerCrop(srcW: Int, srcH: Int, targetW: Int, targetH: Int): IntArray {
         if (srcW <= 0 || srcH <= 0) return intArrayOf(0, 0, srcW, srcH)

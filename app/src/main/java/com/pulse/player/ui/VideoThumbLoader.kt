@@ -181,12 +181,11 @@ object VideoThumbLoader {
         if (DebugLog.isThumbBlacklisted(uri)) return null
         val isLocal = uri.startsWith("content://") || uri.startsWith("file://")
         // 本地高危容器直接占位：系统抽帧原生层崩了 Java 接不住。
-        // 网络 FLV 不在此列：走软解优先的 ExoPlayer 抽帧（见 remoteFrame），
-        // VP6 无解码器只会报错退占位，不进硬件解码器。
         if (isLocal && ThumbLogic.isRiskyThumbFormat(uri)) return null
-        if (!isLocal && ThumbLogic.isRiskyThumbFormat(uri) &&
-            !uri.lowercase().substringBefore('?').let { it.endsWith(".flv") || it.endsWith(".f4v") }
-        ) return null
+        // 远程抽帧白名单：FLV/F4V 等老容器一律占位，不再走 Media3/MediaCodec
+        // 抽帧。真机实证抖音直播 FLV 软解优先仍原生崩（无软解落硬解），
+        // 靠崩一次拉黑一个不可接受；白名单外直接占位，播放不受影响。
+        if (!isLocal && !ThumbLogic.isRemoteThumbAllowed(uri)) return null
         // 面包屑：原生崩溃后下次启动能看到崩在哪个文件，并拉黑它
         DebugLog.markNativeStage(if (isLocal) "local-thumb" else "remote-thumb", uri)
         return try {
@@ -251,14 +250,15 @@ object VideoThumbLoader {
             try {
                 val server = serverId?.let { serverStore.find(it) }
                 val dataSourceFactory = SchemeDispatchDataSource.factory(app, server)
-                // 抽帧软解优先：硬件解码器抽老容器/异常码流可能原生崩进程，
-                // 软解慢一点但只是一帧；无软解时才落回硬解列表
+                // 抽帧只用软件解码器：硬件解码器抽异常码流可能原生崩进程，
+                // 「软解优先」排序在无软解时仍落回硬解（FLV HEVC 真机崩过），
+                // 改为过滤掉硬解——HEVC 等无软解编码直接报错退占位，宁缺毋崩。
+                // 缩略图只是一帧，软解速度足够。
                 val renderersFactory = DefaultRenderersFactory(app)
                     .setMediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
-                        val infos = MediaCodecUtil.getDecoderInfos(
+                        MediaCodecUtil.getDecoderInfos(
                             mimeType, requiresSecure, requiresTunneling
-                        )
-                        infos.sortedBy { if (it.softwareOnly) 0 else 1 }
+                        ).filter { it.softwareOnly }
                     }
                 val p = ExoPlayer.Builder(app, renderersFactory)
                     .setLooper(playerThread.looper)

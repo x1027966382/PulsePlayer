@@ -98,6 +98,9 @@ class FlvRemuxEngine(
 
     private var failCount = 0
 
+    /** 定位代际：新定位取代排队中的旧定位，旧任务不读网络不回调 */
+    private val locateGeneration = AtomicLong(0L)
+
     /** 历次定位/采样观测到的关键帧：重复拖到附近时直接复用，免一次 2MB 窗口读取 */
     @Volatile
     private var knownKeyframes: List<FlvAnchor> = emptyList()
@@ -150,16 +153,24 @@ class FlvRemuxEngine(
         }
     }
 
-    /** 拖动时如果索引还没预热好，就地快速建一次（只有 1~2 个小请求） */
-    fun locate(targetMs: Long): FlvStart {
+    /**
+     * 拖动时如果索引还没预热好，就地快速建一次（只有 1~2 个小请求）。
+     * 返回 null = 定位失败，调用方保持原位继续播，绝不退回文件开头
+     * （旧版失败返回起点并重建流，用户看到的是跳回 0:00）。
+     */
+    fun locate(targetMs: Long): FlvStart? {
         val idx = index ?: try {
             buildIndex().also { index = it }
         } catch (t: Throwable) {
-            DebugLog.log("REMUX", "临时建索引失败，从文件头播放", t)
-            return finishLocate(targetMs, FlvStart(13L, 0L), "索引失败")
+            DebugLog.log("REMUX", "临时建索引失败，保持原位", t)
+            return if (targetMs <= 0L) FlvStart(13L, 0L) else null
         }
-        if (!idx.valid || idx.totalLength <= 13L || targetMs <= 0L) {
+        if (targetMs <= 0L) {
             return finishLocate(targetMs, FlvStart(13L, 0L), "目标在起点")
+        }
+        if (!idx.valid || idx.totalLength <= 13L) {
+            DebugLog.log("REMUX", "索引无效，定位失败保持原位")
+            return null
         }
 
         val target = min(targetMs, idx.durationMs)
@@ -220,7 +231,8 @@ class FlvRemuxEngine(
             // 开始解析会立刻读到非法 size → EOF → 黑屏 → 看门狗回退 → 位置丢成 0:00。
             return finishLocate(target, FlvStart(safe.offset, safe.timeMs), "未命中关键帧，从对齐 tag 起播")
         }
-        return finishLocate(target, FlvStart(13L, 0L), "窗口无法对齐 tag，退回文件开头")
+        DebugLog.log("REMUX", "窗口无法对齐 tag，定位失败保持原位")
+        return null
     }
 
     /** 每条定位路径都留一行日志，真机上才能区分「命中」和「兜底」 */
@@ -257,20 +269,64 @@ class FlvRemuxEngine(
             .coerceIn(13L, max(13L, total - 1))
     }
 
-    /** 后台定位。回调在后台线程执行，调用方自己切回主线程。 */
-    fun locateAsync(targetMs: Long, onResult: (FlvStart) -> Unit) {
+    /**
+     * 后台定位。回调在后台线程执行，调用方自己切回主线程。
+     * - 串行化：executor 单线程 + 代际号，排队中的旧定位被新定位取代后
+     *   直接作废（不读网络不回调），取消只取消旧任务不误伤新任务；
+     * - 中断/401 失败重试一次：上一条转封装流关闭、线程中断残留或 NAS
+     *   并发拒绝会以 InterruptedIOException 打断本次窗口读取
+     *   （真机：定位 220s 成功后再定位 98s 中断），清中断标记后重试；
+     * - 仍失败回调 null，调用方保持原位继续播，不退回文件开头。
+     */
+    fun locateAsync(targetMs: Long, onResult: (FlvStart?) -> Unit) {
+        val generation = locateGeneration.incrementAndGet()
         val submitted = runCatching {
             executor.execute {
-                val start = try {
-                    locate(targetMs)
-                } catch (t: Throwable) {
-                    DebugLog.log("REMUX", "定位异常，退回文件开头", t)
-                    FlvStart(13L, 0L)
+                if (FlvLogic.isStaleLocate(generation, locateGeneration.get())) {
+                    DebugLog.log("REMUX", "旧定位已作废（目标 " + targetMs / 1000 + "s）")
+                    return@execute
+                }
+                var start: FlvStart? = null
+                for (attempt in 0..1) {
+                    try {
+                        start = locate(targetMs)
+                        break
+                    } catch (t: Throwable) {
+                        val retry = FlvLogic.shouldRetryLocate(
+                            attempt, isCancellation(t), isAuthRejected(t), cancelled
+                        )
+                        if (!retry) {
+                            DebugLog.log("REMUX", "定位异常，保持原位", t)
+                            start = null
+                            break
+                        }
+                        DebugLog.log("REMUX", "定位被中断/拒绝，清中断标记后重试一次", t)
+                        // 清掉残留中断标记，否则重试的读取会立刻再抛 InterruptedIOException
+                        Thread.interrupted()
+                        runCatching { Thread.sleep(300L) }
+                        Thread.interrupted()
+                    }
+                }
+                if (FlvLogic.isStaleLocate(generation, locateGeneration.get())) {
+                    DebugLog.log("REMUX", "定位结果已过期，丢弃（目标 " + targetMs / 1000 + "s）")
+                    return@execute
                 }
                 onResult(start)
             }
         }
-        if (submitted.isFailure) onResult(FlvStart(13L, 0L))
+        if (submitted.isFailure) onResult(null)
+    }
+
+    /** NAS 并发连接上限/瞬时拒绝的 401，串行重试可恢复 */
+    private fun isAuthRejected(t: Throwable): Boolean {
+        var c: Throwable? = t
+        var depth = 0
+        while (c != null && depth++ < 8) {
+            val m = c.message.orEmpty()
+            if (m.contains("401") || m.contains("InvalidResponseCode")) return true
+            c = c.cause
+        }
+        return false
     }
 
     /** 交给 ExoPlayer 的 MediaSource；外挂字幕用 MergingMediaSource 合并 */
@@ -411,34 +467,32 @@ class FlvRemuxEngine(
             val samples = if (economical) 2 else 4
             val sampleBytes = if (economical) SAMPLE_BYTES else SAMPLE_BYTES_LOCAL
             if (economical && samples == 2) {
-                // 省流模式下两个采样窗口相互独立：并行读取，把冷启动首拖的
-                // 「建索引」阶段从 3 个串行 RTT 降到 2 个（头 1 个 + 采样 1 个）。
-                // 每个 readWindow 都走各自的 DataSource 实例，互不干扰。
-                val wins = arrayOfNulls<Window>(samples)
-                val jobs = (1..samples).map { i ->
+                // 采样串行化：并行两个窗口 + 播放流并发时 NAS 偶发 401
+                // （并发连接上限/瞬时拒绝，真机复现），串行重试虽有兜底
+                // 但重试时播放流仍在，仍可能 401。改为一开始就串行，
+                // 失败再串行重试一次（间隔 300ms 等连接释放）。
+                for (i in 1..samples) {
                     val center = 13L + (total - 13L) * i / (samples + 1)
-                    Thread {
-                        try {
-                            wins[i - 1] = readWindow(max(13L, center - sampleBytes / 2), sampleBytes)
-                        } catch (t: Throwable) {
-                            DebugLog.log("REMUX", "采样窗口 $i 读取失败", t)
-                        }
-                    }.also { it.start() }
-                }
-                jobs.forEach { it.join() }
-                // 并行采样偶发 401（NAS 并发连接上限/瞬时拒绝）时串行重试一次，
-                // 否则锚点少一个，VBR 定位精度直接掉一档
-                for (i in wins.indices) {
-                    if (wins[i] == null) {
-                        val center = 13L + (total - 13L) * (i + 1) / (samples + 1)
-                        wins[i] = runCatching {
+                    var win: Window? = null
+                    for (attempt in 0..1) {
+                        win = runCatching {
                             readWindow(max(13L, center - sampleBytes / 2), sampleBytes)
                         }.onFailure {
-                            DebugLog.log("REMUX", "采样窗口 " + (i + 1) + " 重试仍失败", it)
+                            DebugLog.log(
+                                "REMUX",
+                                "采样窗口 " + i + if (attempt == 0) " 读取失败，串行重试" else " 重试仍失败",
+                                it
+                            )
                         }.getOrNull()
+                        if (win != null) break
+                        if (attempt == 0) {
+                            Thread.interrupted()
+                            runCatching { Thread.sleep(300L) }
+                            Thread.interrupted()
+                        }
                     }
+                    win?.let { processSample(it, anchors) }
                 }
-                wins.forEach { win -> win?.let { processSample(it, anchors) } }
             } else {
                 for (i in 1..samples) {
                     val center = 13L + (total - 13L) * i / (samples + 1)

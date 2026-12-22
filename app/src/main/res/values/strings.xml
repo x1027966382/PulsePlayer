@@ -51,6 +51,7 @@
     <string name="seek_building">解析时间轴…</string>
     <string name="seek_locating">正在转码定位…</string>
     <string name="seek_located">已定位到 %1$s</string>
+    <string name="seek_failed_keep">定位失败，保持原位</string>
     <string name="cd_seek_back">后退 10 秒</string>
     <string name="cd_seek_forward">前进 10 秒</string>
     <string name="cd_seek_mode">切换播放模式</string>
@@ -113,6 +114,7 @@
     <string name="audio_other_short">外接</string>
     <string name="audio_output_toast">音频输出：%1$s</string>
     <string name="cd_rotate">旋转屏幕</string>
+    <string name="cd_fullscreen">全屏</string>
     <string name="cd_audio">查看音频输出</string>
     <string name="cd_prev">上一个视频</string>
     <string name="cd_next">下一个视频</string>

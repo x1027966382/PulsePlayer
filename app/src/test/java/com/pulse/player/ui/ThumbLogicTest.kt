@@ -67,6 +67,36 @@ class ThumbLogicTest {
     }
 
     @Test
+    fun `4K帧采样解包不全量分配`() {
+        // 3840x2160 帧采样到 <=960x540，像素数与源分辨率无关，防启动重抽 OOM
+        val w = 3840; val h = 2160; val rowStride = w * 4
+        val bytes = ByteArray(rowStride * h) { 0xFF.toByte() }
+        val out = ThumbLogic.unpackRgbaSampled(bytes, w, h, rowStride, 4)
+        assertEquals(960, out.width)
+        assertEquals(540, out.height)
+        assertEquals(960 * 540, out.pixels.size)
+    }
+
+    @Test
+    fun `小帧采样步长为1且颜色正确`() {
+        val bytes = ByteArray(2 * 2 * 4)
+        bytes[0] = 255.toByte(); bytes[3] = 0xFF.toByte() // 左上红
+        val out = ThumbLogic.unpackRgbaSampled(bytes, 2, 2, 8, 4)
+        assertEquals(2, out.width)
+        assertEquals(0xFFFF0000.toInt(), out.pixels[0])
+    }
+
+    @Test
+    fun `异常crop不越界`() {
+        val bytes = ByteArray(4 * 4 * 4) { 0xFF.toByte() }
+        val out = ThumbLogic.unpackRgbaSampled(
+            bytes, 4, 4, 16, 4, cropLeft = -2, cropTop = -1, cropWidth = 99, cropHeight = 99
+        )
+        assertEquals(4, out.width)
+        assertEquals(4, out.height)
+    }
+
+    @Test
     fun `编号两位数`() {
         assertEquals("01", ThumbLogic.indexLabel(0))
         assertEquals("09", ThumbLogic.indexLabel(8))

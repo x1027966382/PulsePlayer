@@ -189,6 +189,14 @@ class MainActivity : AppCompatActivity() {
         } else {
             requestPermission()
         }
+        DebugLog.consumeCrashNotice()?.let { notice ->
+            MaterialAlertDialogBuilder(this)
+                .setTitle("上次异常退出")
+                .setMessage(notice)
+                .setPositiveButton("复制日志") { _, _ -> copyToClipboard(DebugLog.dump()) }
+                .setNegativeButton("知道了", null)
+                .show()
+        }
     }
 
     override fun onResume() {
@@ -363,8 +371,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val label = getString(R.string.continue_hint, formatMs(target.position))
-        binding.tvContinueLabel.text = target.title.ifBlank { label } + " · " + label
-        binding.tvContinueThumbTitle.text = target.title
+        binding.tvContinueTitle.text = target.title
+        binding.tvContinueLabel.text = label
         binding.pbContinue.progress = (target.progress * 100).toInt()
         VideoThumbLoader.bind(
             binding.ivContinueThumb, binding.continuePlaceholder,

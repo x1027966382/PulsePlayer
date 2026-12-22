@@ -25,6 +25,7 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.pulse.player.data.DebugLog
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.SettingsStore
 import com.pulse.player.playback.SchemeDispatchDataSource
@@ -152,8 +153,11 @@ object VideoThumbLoader {
                         failedAt[uri] = System.currentTimeMillis()
                     }
                 }
-            } catch (_: Exception) {
+            } catch (t: Throwable) {
+                // OOM 是 Error 不是 Exception：不接住会直接杀进程且无日志
+                DebugLog.log("THUMB", "缩略图生成失败，退回占位", t)
                 synchronized(waiters) { waiters.remove(uri) }
+                synchronized(failedAt) { failedAt[uri] = System.currentTimeMillis() }
             }
         }
     }
@@ -171,7 +175,7 @@ object VideoThumbLoader {
             val allowNetwork = SettingsStore(app).networkThumbnails
             if (allowNetwork) remoteFrame(uri, serverId) else null
         }
-    }.getOrNull()
+    }.onFailure { DebugLog.log("THUMB", "抽帧异常，退回占位", it) }.getOrNull()
 
     /** 本机视频优先用系统已生成的缩略图，取不到再用 MediaMetadataRetriever 抽帧 */
     private fun localFrame(uri: String): Bitmap? {
@@ -198,8 +202,22 @@ object VideoThumbLoader {
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
             val at = if (duration > 3_000) duration * 1000L / 10 else 1_000L
-            val frame = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            // 原始帧可能是 4K 全尺寸，只需 480 宽缩略图，缩放后回收原图省内存
+            // 优先让系统直接出缩放帧：全尺寸帧（4K 约 33MB/张）启动重抽多张易 OOM
+            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                runCatching {
+                    retriever.getScaledFrameAtTime(
+                        at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, W, H
+                    )
+                }.getOrNull()
+            } else {
+                val vw = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+                )?.toIntOrNull() ?: 0
+                // 老系统没有缩放抽帧且源分辨率过大时放弃，退回占位不冒险
+                if (vw in 1..1920) {
+                    retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } else null
+            }
             if (frame == null || frame.width <= W) frame else {
                 val scaled = Bitmap.createScaledBitmap(
                     frame, W, (frame.height * W / frame.width).coerceAtLeast(1), true
@@ -248,7 +266,9 @@ object VideoThumbLoader {
                     if (latch.count > 0) {
                         val image = runCatching { r.acquireLatestImage() }.getOrNull()
                         if (image != null) {
-                            val bmp = runCatching { toBitmap(image) }.getOrNull()
+                            val bmp = runCatching { toBitmap(image) }
+                                .onFailure { DebugLog.log("THUMB", "网络帧解包失败", it) }
+                                .getOrNull()
                             image.close()
                             // 片头黑场：近黑帧换到 1/3 处重抽一次，提高成功率/观感
                             if (bmp != null && !darkRetried && isNearBlack(bmp)) {
@@ -288,7 +308,8 @@ object VideoThumbLoader {
                     if (latch.count > 0) latch.countDown()
                     cleanup()
                 }, 8_000L)
-            } catch (_: Exception) {
+            } catch (t: Throwable) {
+                DebugLog.log("THUMB", "网络抽帧启动失败", t)
                 latch.countDown()
                 playerHandler.post { cleanup() }
             }
@@ -320,22 +341,25 @@ object VideoThumbLoader {
      * 解码器出帧尺寸未必等于请求尺寸，按固定 480 宽顺序读会逐行错位花屏。
      * 解包后居中裁剪到 16:9 再缩到 480×270。
      */
-    private fun toBitmap(image: Image): Bitmap {
-        val plane = image.planes[0]
+    private fun toBitmap(image: Image): Bitmap? {
+        val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer.duplicate()
         buffer.rewind()
+        // 解码器可能按原始分辨率出帧：采样解包到 <=960x540，
+        // 不做 bytes+IntArray+Bitmap 三份全尺寸拷贝（4K 约 100MB，启动重抽即 OOM）
         val bytes = ByteArray(buffer.remaining())
         buffer.get(bytes)
         val crop = image.cropRect
-        val pixels = ThumbLogic.unpackRgba(
+        val sampled = ThumbLogic.unpackRgbaSampled(
             bytes, image.width, image.height, plane.rowStride, plane.pixelStride,
             crop.left, crop.top, crop.width(), crop.height()
         )
-        val cw = crop.width().coerceAtLeast(1)
-        val ch = crop.height().coerceAtLeast(1)
-        val frame = Bitmap.createBitmap(pixels, cw, ch, Bitmap.Config.ARGB_8888)
-        if (cw == W && ch == H) return frame
-        val c = ThumbLogic.centerCrop(cw, ch, W, H)
+        if (sampled.width <= 0 || sampled.height <= 0) return null
+        val frame = Bitmap.createBitmap(
+            sampled.pixels, sampled.width, sampled.height, Bitmap.Config.ARGB_8888
+        )
+        if (sampled.width == W && sampled.height == H) return frame
+        val c = ThumbLogic.centerCrop(sampled.width, sampled.height, W, H)
         val cropped = Bitmap.createBitmap(frame, c[0], c[1], c[2], c[3])
         val scaled = Bitmap.createScaledBitmap(cropped, W, H, true)
         if (cropped !== frame) frame.recycle()
@@ -347,10 +371,18 @@ object VideoThumbLoader {
 
     private fun readDisk(uri: String): Bitmap? = runCatching {
         val f = fileOf(uri)
-        if (!f.isFile) null else BitmapFactory.decodeFile(
-            f.absolutePath,
-            BitmapFactory.Options().apply { inSampleSize = 1 }
-        )
+        if (!f.isFile) null else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.absolutePath, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > W * 2 || bounds.outHeight / sample > H * 2) {
+                sample *= 2
+            }
+            BitmapFactory.decodeFile(
+                f.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            )
+        }
     }.getOrNull()
 
     private fun writeDisk(uri: String, bitmap: Bitmap) = runCatching {

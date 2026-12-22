@@ -41,12 +41,14 @@ object ThumbLogic {
         cropHeight: Int = height
     ): IntArray {
         val ps = pixelStride.coerceAtLeast(4)
-        val w = cropWidth.coerceIn(0, (width - cropLeft).coerceAtLeast(0))
-        val h = cropHeight.coerceIn(0, (height - cropTop).coerceAtLeast(0))
+        val left = cropLeft.coerceAtLeast(0)
+        val top = cropTop.coerceAtLeast(0)
+        val w = cropWidth.coerceIn(0, (width - left).coerceAtLeast(0))
+        val h = cropHeight.coerceIn(0, (height - top).coerceAtLeast(0))
         if (w == 0 || h == 0) return IntArray(0)
         val out = IntArray(w * h)
         for (y in 0 until h) {
-            var src = (cropTop + y) * rowStride + cropLeft * ps
+            var src = (top + y) * rowStride + left * ps
             var dst = y * w
             for (x in 0 until w) {
                 if (src + 3 >= bytes.size) return out
@@ -59,6 +61,57 @@ object ThumbLogic {
             }
         }
         return out
+    }
+
+    class SampledPixels(val pixels: IntArray, val width: Int, val height: Int)
+
+    /**
+     * 采样解包：解码器可能按原始分辨率出帧（4K 帧全量解包要同时占
+     * bytes+IntArray+Bitmap 三份 ~100MB，启动时多张缩略图重抽直接 OOM 闪退）。
+     * 这里按步长抽样到不超过 maxW×maxH，内存与源分辨率无关。
+     */
+    fun unpackRgbaSampled(
+        bytes: ByteArray,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        cropLeft: Int = 0,
+        cropTop: Int = 0,
+        cropWidth: Int = width,
+        cropHeight: Int = height,
+        maxW: Int = 960,
+        maxH: Int = 540
+    ): SampledPixels {
+        val ps = pixelStride.coerceAtLeast(4)
+        val left = cropLeft.coerceAtLeast(0)
+        val top = cropTop.coerceAtLeast(0)
+        val w = cropWidth.coerceIn(0, (width - left).coerceAtLeast(0))
+        val h = cropHeight.coerceIn(0, (height - top).coerceAtLeast(0))
+        if (w == 0 || h == 0 || rowStride <= 0) return SampledPixels(IntArray(0), 0, 0)
+        val step = maxOf(
+            (w + maxW - 1) / maxW,
+            (h + maxH - 1) / maxH,
+            1
+        )
+        val outW = (w + step - 1) / step
+        val outH = (h + step - 1) / step
+        val out = IntArray(outW * outH)
+        for (oy in 0 until outH) {
+            val y = oy * step
+            var dst = oy * outW
+            for (ox in 0 until outW) {
+                val src = (top + y).toLong() * rowStride + (left + ox * step).toLong() * ps
+                if (src + 3 >= bytes.size) return SampledPixels(out, outW, outH)
+                val i = src.toInt()
+                val r = bytes[i].toInt() and 0xFF
+                val g = bytes[i + 1].toInt() and 0xFF
+                val b = bytes[i + 2].toInt() and 0xFF
+                val a = bytes[i + 3].toInt() and 0xFF
+                out[dst++] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return SampledPixels(out, outW, outH)
     }
 
     /** 居中裁剪到目标宽高比，返回 [left, top, width, height] */

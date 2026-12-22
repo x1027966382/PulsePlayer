@@ -116,7 +116,7 @@
             android:id="@+id/continuePlaceholder"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:gravity="bottom|start"
+            android:gravity="top|start"
             android:orientation="vertical"
             android:padding="18dp">
 
@@ -126,22 +126,11 @@
                 android:contentDescription="@null"
                 android:src="@drawable/ic_play"
                 app:tint="@color/text_secondary" />
-
-            <TextView
-                android:id="@+id/tvContinueThumbTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:ellipsize="end"
-                android:maxLines="2"
-                android:textColor="@color/text_primary"
-                android:textSize="22sp"
-                android:textStyle="bold" />
         </LinearLayout>
 
         <View
             android:layout_width="match_parent"
-            android:layout_height="72dp"
+            android:layout_height="96dp"
             android:layout_gravity="bottom"
             android:background="@drawable/bg_scrim_bottom" />
 
@@ -155,14 +144,26 @@
             android:paddingBottom="14dp">
 
             <TextView
-                android:id="@+id/tvContinueLabel"
+                android:id="@+id/tvContinueTitle"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
-                android:maxLines="1"
+                android:lineSpacingMultiplier="1.15"
+                android:maxLines="2"
                 android:textColor="@color/text_primary"
-                android:textSize="15sp"
+                android:textSize="17sp"
                 android:textStyle="bold"
+                tools:text="[2026-05-02][佳栖于梧][栖栖的直播间].mp4" />
+
+            <TextView
+                android:id="@+id/tvContinueLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
                 tools:text="继续播放 · 上回看到 12:36" />
 
             <ProgressBar

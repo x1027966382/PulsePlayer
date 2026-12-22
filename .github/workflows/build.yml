@@ -1,0 +1,85 @@
+name: Build APK
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK Licenses
+        run: yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses
+
+      - name: Install Android SDK Platform & Build Tools
+        run: /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      # 固定签名：ci-keystore.p12.b64 是密码加密的 PKCS12（可公开提交），
+      # 密码只放在仓库 Secrets（CI_KEYSTORE_PASSWORD / CI_KEY_PASSWORD）。
+      - name: Prepare Signing Keystore
+        env:
+          CI_KEYSTORE_PASSWORD: ${{ secrets.CI_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$CI_KEYSTORE_PASSWORD" ]; then
+            base64 -d ci-keystore.p12.b64 > ci-release.keystore
+            ls -l ci-release.keystore
+            echo "Using fixed signing keystore (APK can upgrade in place)."
+          else
+            echo "::error::CI_KEYSTORE_PASSWORD secret not set; refusing to publish debug-signed APK."
+            exit 1
+          fi
+
+      # 仓库里阿里云镜像优先（国内本地构建需要）；CI 海外 runner 拉镜像偶发 502，
+      # 失败自动重试一次，官方源在 settings 里作兜底。
+      - name: Build Release APK
+        env:
+          CI_KEYSTORE_PATH: ci-release.keystore
+          CI_KEYSTORE_PASSWORD: ${{ secrets.CI_KEYSTORE_PASSWORD }}
+          CI_KEY_PASSWORD: ${{ secrets.CI_KEY_PASSWORD }}
+          CI_KEY_ALIAS: pulseplayer
+        run: |
+          ./gradlew assembleRelease --no-daemon || { echo "first attempt failed, retrying once"; sleep 20; ./gradlew assembleRelease --no-daemon; }
+
+      - name: Verify Signing Fingerprint
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          /usr/local/lib/android/sdk/build-tools/34.0.0/apksigner verify --print-certs "$APK" | tee /tmp/certs.txt
+          grep -qi "3ee5ee51ebad8d44c82aadd3ff3e4665712ddce792ff38720120d311001a853b" /tmp/certs.txt || { echo "::error::Signing fingerprint mismatch, refusing to publish"; exit 1; }
+
+      - name: Upload APK as Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulsePlayer-APK
+          path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Prepare Release Info
+        id: release_info
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          TAG="v${VERSION}-build${{ github.run_number }}"
+          cp app/build/outputs/apk/release/app-release.apk "PulsePlayer-${TAG}.apk"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk=PulsePlayer-${TAG}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_info.outputs.tag }}
+          name: PulsePlayer ${{ steps.release_info.outputs.tag }}
+          body: |
+            自动构建（Build #${{ github.run_number }}，提交 ${{ github.sha }}）
+
+            下载下方 APK 安装。v3.13 起为固定签名，首次需卸载旧版；之后可覆盖升级。
+          files: ${{ steps.release_info.outputs.apk }}

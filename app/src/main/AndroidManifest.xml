@@ -55,6 +55,7 @@ android:usesCleartextTraffic="true"
             android:name=".player.MpvPlayerActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="false"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.PulsePlayer.Player" />
     </application>
 

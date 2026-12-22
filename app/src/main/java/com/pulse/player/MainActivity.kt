@@ -67,6 +67,8 @@ class MainActivity : AppCompatActivity() {
     private var gridMode = false
     private var emptyText: String = ""
     private var themeAtCreate = 0
+    private val searchHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val searchRunnable = Runnable { applyEntries() }
 
     /** 继续播放的目标（最近一条没看完的记录） */
     private var continueTarget: RecentItem? = null
@@ -170,10 +172,14 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
 
-        // 搜索：输入即过滤当前列表
+        // 搜索：输入即过滤当前列表。150ms 防抖：逐字全量过滤+排序大库会卡主线程，
+        // 连打时只在停顿后算一次（成熟列表搜索的常规做法）
         binding.etSearch.doAfterTextChanged { text ->
-            query = text?.toString()?.trim().orEmpty()
-            applyEntries()
+            val q = text?.toString()?.trim().orEmpty()
+            if (q == query) return@doAfterTextChanged
+            query = q
+            searchHandler.removeCallbacks(searchRunnable)
+            searchHandler.postDelayed(searchRunnable, 150L)
         }
 
         binding.btnSort.setOnClickListener { showSortDialog() }
@@ -197,6 +203,24 @@ class MainActivity : AppCompatActivity() {
                 .setNegativeButton("知道了", null)
                 .show()
         }
+    }
+
+    /**
+     * 只在形态真变时换 LayoutManager/Adapter：重复赋值会重置滚动位置并全量重绑。
+     */
+    private fun ensureEntryListMode() {
+        val lm = binding.rvEntries.layoutManager
+        if (gridMode && lm !is GridLayoutManager) {
+            binding.rvEntries.layoutManager = GridLayoutManager(this, 2)
+        } else if (!gridMode && (lm == null || lm is GridLayoutManager)) {
+            binding.rvEntries.layoutManager = LinearLayoutManager(this)
+        }
+        if (binding.rvEntries.adapter !== entryAdapter) binding.rvEntries.adapter = entryAdapter
+    }
+
+    override fun onDestroy() {
+        searchHandler.removeCallbacks(searchRunnable)
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -335,7 +359,7 @@ class MainActivity : AppCompatActivity() {
             ascending = sortAscending,
             pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
         )
-        entryAdapter.submitList(sorted)
+        entryAdapter.submitEntries(sorted)
         val isEmpty = sorted.isEmpty()
         binding.emptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
         if (isEmpty) {
@@ -480,9 +504,7 @@ class MainActivity : AppCompatActivity() {
         crumbs.clear()
         binding.btnAddServer.visibility = View.GONE
         binding.searchBar.visibility = View.VISIBLE
-        binding.rvEntries.layoutManager =
-            if (gridMode) GridLayoutManager(this, 2) else LinearLayoutManager(this)
-        binding.rvEntries.adapter = entryAdapter
+        ensureEntryListMode()
 
         val folder = localFolder
         if (folder == null) {
@@ -531,9 +553,7 @@ class MainActivity : AppCompatActivity() {
         binding.pathBar.visibility = View.GONE
         binding.btnAddServer.visibility = View.GONE
         binding.searchBar.visibility = View.VISIBLE
-        binding.rvEntries.layoutManager =
-            if (gridMode) GridLayoutManager(this, 2) else LinearLayoutManager(this)
-        binding.rvEntries.adapter = entryAdapter
+        ensureEntryListMode()
         refreshRecents()
         if (localLoaded) {
             lifecycleScope.launch { loadLocalVideos() }
@@ -567,11 +587,13 @@ class MainActivity : AppCompatActivity() {
         wantRecent = false
         wantContinue = false
         applyHeroVisibility()
-        binding.rvEntries.layoutManager = LinearLayoutManager(this)
+        if (binding.rvEntries.layoutManager !is LinearLayoutManager ||
+            binding.rvEntries.layoutManager is GridLayoutManager
+        ) binding.rvEntries.layoutManager = LinearLayoutManager(this)
         val servers = serverStore.loadAll()
-        serverAdapter.submitList(servers)
+        serverAdapter.submitServers(servers)
         updateHeroStat(serverCount = servers.size)
-        binding.rvEntries.adapter = serverAdapter
+        if (binding.rvEntries.adapter !== serverAdapter) binding.rvEntries.adapter = serverAdapter
         binding.emptyState.visibility = if (servers.isEmpty()) View.VISIBLE else View.GONE
         binding.tvEmpty.text = getString(R.string.empty_servers)
     }
@@ -600,9 +622,7 @@ class MainActivity : AppCompatActivity() {
         val server = currentServer ?: return
         val target = crumbs.lastOrNull()?.target ?: ""
         showingServerList = false
-        binding.rvEntries.adapter = entryAdapter
-        binding.rvEntries.layoutManager =
-            if (gridMode) GridLayoutManager(this, 2) else LinearLayoutManager(this)
+        ensureEntryListMode()
         binding.pathBar.visibility = View.VISIBLE
         binding.btnAddServer.visibility = View.GONE
         binding.searchBar.visibility = View.VISIBLE

@@ -26,12 +26,30 @@ class ServerAdapter(
         holder.bind(getItem(position), position)
     }
 
+    override fun onBindViewHolder(
+        holder: ServerViewHolder, position: Int, payloads: MutableList<Any>
+    ) {
+        if (payloads.contains(PAYLOAD_INDEX)) holder.bindIndex(position)
+        else super.onBindViewHolder(holder, position, payloads)
+    }
+
+    fun submitServers(list: List<ServerConfig>) {
+        submitList(list) {
+            if (itemCount > 0) notifyItemRangeChanged(0, itemCount, PAYLOAD_INDEX)
+        }
+    }
+
     inner class ServerViewHolder(
         private val binding: ItemServerBinding
     ) : RecyclerView.ViewHolder(binding.root) {
 
+        fun bindIndex(position: Int) {
+            val label = ThumbLogic.indexLabel(position)
+            if (binding.tvIndex.text != label) binding.tvIndex.text = label
+        }
+
         fun bind(server: ServerConfig, position: Int) {
-            binding.tvIndex.text = ThumbLogic.indexLabel(position)
+            bindIndex(position)
             binding.tvName.text = server.name
             binding.tvType.text = when (server.type) {
                 ServerType.SMB -> "SMB"
@@ -67,12 +85,13 @@ class ServerAdapter(
     }
 
     companion object {
+        private const val PAYLOAD_INDEX = "index"
         private val DIFF = object : DiffUtil.ItemCallback<ServerConfig>() {
             override fun areItemsTheSame(oldItem: ServerConfig, newItem: ServerConfig): Boolean =
                 oldItem.id == newItem.id
 
             override fun areContentsTheSame(oldItem: ServerConfig, newItem: ServerConfig): Boolean =
-                false
+                oldItem == newItem
         }
     }
 }

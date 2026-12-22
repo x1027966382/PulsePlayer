@@ -756,7 +756,11 @@ class PlayerActivity : AppCompatActivity() {
         if (seekDragging) return
         val duration = absoluteDuration()
         binding.seekProgress.isEnabled = duration > 0L
-        binding.tvSeekPosition.text = formatTime(absolutePosition())
+        val posText = formatTime(absolutePosition())
+        if (posText != lastSeekPosText) {
+            lastSeekPosText = posText
+            binding.tvSeekPosition.text = posText
+        }
         if (duration > 0L) {
             binding.seekProgress.progress =
                 (absolutePosition().toDouble() / duration * SEEK_SCALE).toInt().coerceIn(0, SEEK_SCALE)
@@ -764,7 +768,11 @@ class PlayerActivity : AppCompatActivity() {
                 if (remuxMode) remuxBaseMs else 0L
             binding.seekProgress.secondaryProgress =
                 (buffered.toDouble() / duration * SEEK_SCALE).toInt().coerceIn(0, SEEK_SCALE)
-            binding.tvSeekDuration.text = formatTime(duration)
+            val durText = formatTime(duration)
+            if (durText != lastSeekDurText) {
+                lastSeekDurText = durText
+                binding.tvSeekDuration.text = durText
+            }
         } else {
             binding.seekProgress.progress = 0
             binding.seekProgress.secondaryProgress = 0
@@ -878,6 +886,10 @@ class PlayerActivity : AppCompatActivity() {
     private fun isPlaying(): Boolean = player?.isPlaying == true
 
     private var lastPlayIconPlaying: Boolean? = null
+    private var lastMetaTitle: String? = null
+    private var lastMetaDuration: Long = -1L
+    private var lastSeekPosText: String? = null
+    private var lastSeekDurText: String? = null
 
     private fun togglePlayPause() {
         val p = player ?: return
@@ -2052,12 +2064,19 @@ class PlayerActivity : AppCompatActivity() {
                 .setState(state, absolutePosition(), if (p.isPlaying) 1f else 0f)
                 .build()
         )
-        session.setMetadata(
-            MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, videoTitle.ifBlank { "声影" })
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, absoluteDuration())
-                .build()
-        )
+        // tick 每 250ms 跑一次，metadata 只在标题/时长真变时重建下发
+        val metaTitle = videoTitle.ifBlank { "声影" }
+        val metaDuration = absoluteDuration()
+        if (metaTitle != lastMetaTitle || metaDuration != lastMetaDuration) {
+            lastMetaTitle = metaTitle
+            lastMetaDuration = metaDuration
+            session.setMetadata(
+                MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, metaTitle)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, metaDuration)
+                    .build()
+            )
+        }
     }
 
     // ------------------------------------------------------------ 更多面板：画面 / 睡眠 / 轨道

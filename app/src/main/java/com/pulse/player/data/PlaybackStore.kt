@@ -32,36 +32,58 @@ class PlaybackStore(context: Context) {
         if (uri.isBlank() || position <= 0) return
         // 快播完的不记进度，否则下次进来直接跳结尾
         val finished = duration > 0 && position >= duration - FINISH_GUARD_MS
-        sp.edit()
+        // 播放中每 5 秒存一次：位置+最近列表合并成一次 edit/apply，
+        // SharedPreferences 每次 apply 都整文件重写，两次写是纯浪费
+        val editor = sp.edit()
             .putLong(keyPosition(uri), if (finished) 0L else position)
             .putLong(keyDuration(uri), duration)
-            .apply()
-        if (!finished) addRecent(uri, title, serverId, position, duration)
+        if (!finished) {
+            val item = RecentItem(uri, title, serverId, position, duration, System.currentTimeMillis())
+            val list = (listOf(item) + recents().filterNot { it.uri == uri }).take(MAX_RECENTS)
+            val raw = list.joinToString("\n") { encode(it) }
+            editor.putString(KEY_RECENTS, raw)
+            cacheRecents(raw, list)
+        }
+        editor.apply()
     }
 
     fun positionOf(uri: String): Long = sp.getLong(keyPosition(uri), 0L)
 
-    fun clearAll() = sp.edit().clear().apply()
+    fun clearAll() {
+        synchronized(cacheLock) {
+            cachedRaw = null
+            cachedList = emptyList()
+        }
+        sp.edit().clear().apply()
+    }
 
-    fun recents(): List<RecentItem> = sp.getString(KEY_RECENTS, null)
-        ?.lineSequence()
-        ?.mapNotNull { decode(it) }
-        ?.sortedByDescending { it.updatedAt }
-        ?.toList()
-        .orEmpty()
+    fun recents(): List<RecentItem> {
+        val raw = sp.getString(KEY_RECENTS, null) ?: return emptyList()
+        // 解析缓存：raw 没变就不重复 split/URL 解码。多个 PlaybackStore 实例
+        // 共用 companion 缓存并以 raw 为键，别的实例写过也能靠 raw 变化失效
+        synchronized(cacheLock) {
+            if (cachedRaw == raw) return cachedList
+        }
+        val list = raw.lineSequence()
+            .mapNotNull { decode(it) }
+            .sortedByDescending { it.updatedAt }
+            .toList()
+        cacheRecents(raw, list)
+        return list
+    }
+
+    private fun cacheRecents(raw: String, list: List<RecentItem>) {
+        synchronized(cacheLock) {
+            cachedRaw = raw
+            cachedList = list
+        }
+    }
 
     fun removeRecent(uri: String) {
         val kept = recents().filterNot { it.uri == uri }
-        sp.edit().putString(KEY_RECENTS, kept.joinToString("\n") { encode(it) }).apply()
-    }
-
-    private fun addRecent(uri: String, title: String, serverId: String?, position: Long, duration: Long) {
-        val item = RecentItem(uri, title, serverId, position, duration, System.currentTimeMillis())
-        val list = recents().filterNot { it.uri == uri }
-            .toMutableList()
-            .apply { add(0, item) }
-            .take(MAX_RECENTS)
-        sp.edit().putString(KEY_RECENTS, list.joinToString("\n") { encode(it) }).apply()
+        val raw = kept.joinToString("\n") { encode(it) }
+        cacheRecents(raw, kept)
+        sp.edit().putString(KEY_RECENTS, raw).apply()
     }
 
     private fun encode(item: RecentItem): String = listOf(
@@ -95,6 +117,9 @@ class PlaybackStore(context: Context) {
     private fun keyDuration(uri: String) = "dur:$uri"
 
     companion object {
+        private val cacheLock = Any()
+        private var cachedRaw: String? = null
+        private var cachedList: List<RecentItem> = emptyList()
         private const val KEY_RECENTS = "recents"
         private const val MAX_RECENTS = 20
 

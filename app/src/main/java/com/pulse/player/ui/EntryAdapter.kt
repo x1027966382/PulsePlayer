@@ -59,6 +59,27 @@ class EntryAdapter(
         }
     }
 
+    // 编号随位置变但内容没变：payload 局部刷新只改编号，不重绑缩略图/副标题。
+    // areContentsTheSame 按 AndroidX 官方示例用 equals，恒 false 会导致每次
+    // submitList 全量重绑+多余动画（developer.android.com ListAdapter 文档）。
+    override fun onBindViewHolder(
+        holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>
+    ) {
+        if (payloads.contains(PAYLOAD_INDEX)) {
+            // 网格没有编号，直接忽略 payload，避免回退全量重绑
+            if (holder is ListHolder) holder.bindIndex(position)
+        } else {
+            super.onBindViewHolder(holder, position, payloads)
+        }
+    }
+
+    /** 排序/过滤后编号可能变：提交后对可见行做 payload 局部刷新 */
+    fun submitEntries(list: List<MediaEntry>) {
+        submitList(list) {
+            if (itemCount > 0) notifyItemRangeChanged(0, itemCount, PAYLOAD_INDEX)
+        }
+    }
+
     private fun subtitleOf(entry: MediaEntry): String = when {
         entry.isLocalFolder -> buildString {
             append("${entry.count} 个视频")
@@ -94,9 +115,14 @@ class EntryAdapter(
     inner class ListHolder(
         private val binding: ItemEntryBinding
     ) : RecyclerView.ViewHolder(binding.root) {
+        fun bindIndex(position: Int) {
+            val label = ThumbLogic.indexLabel(position)
+            if (binding.tvIndex.text != label) binding.tvIndex.text = label
+        }
+
         fun bind(entry: MediaEntry, position: Int) {
             // Editorial Noir 编号索引：01 起，铜色等宽
-            binding.tvIndex.text = ThumbLogic.indexLabel(position)
+            bindIndex(position)
             binding.tvName.text = entry.name
             binding.tvSubtitle.text = subtitleOf(entry)
             binding.ivIcon.setImageResource(iconOf(entry))
@@ -122,6 +148,7 @@ class EntryAdapter(
     }
 
     companion object {
+        private const val PAYLOAD_INDEX = "index"
         private const val TYPE_LIST = 0
         private const val TYPE_GRID = 1
 
@@ -133,9 +160,8 @@ class EntryAdapter(
             override fun areItemsTheSame(oldItem: MediaEntry, newItem: MediaEntry): Boolean =
                 oldItem.uri == newItem.uri
 
-            // 编号随位置变，排序/过滤后必须重绑刷新编号（缩略图有防闪烁保护）
             override fun areContentsTheSame(oldItem: MediaEntry, newItem: MediaEntry): Boolean =
-                false
+                oldItem == newItem
         }
     }
 }

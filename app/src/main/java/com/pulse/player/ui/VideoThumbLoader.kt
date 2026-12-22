@@ -63,6 +63,7 @@ object VideoThumbLoader {
     // 同 PlayerActivity：ServerStore 构造要开加密存储+Keystore，网络抽帧是串行队列，
     // 每张图新建一次会把队列拖慢；init() 之后才会被访问
     private val serverStore by lazy { ServerStore(app) }
+    private val settingsStore by lazy { SettingsStore(app) }
     private lateinit var main: Handler
     private lateinit var disk: File
     private lateinit var memory: LruCache<String, Bitmap>
@@ -90,7 +91,8 @@ object VideoThumbLoader {
         memory = object : LruCache<String, Bitmap>(kb) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
         }
-        trimDisk()
+        // init 多在主线程 bind 时触发，listFiles+排序别占主线程
+        worker.execute { runCatching { trimDisk() } }
     }
 
     /** 给列表 / 网格 / 最近播放 / billboard 绑定缩略图；目录项传 isDirectory = true 直接显示占位 */
@@ -136,12 +138,16 @@ object VideoThumbLoader {
 
         worker.execute {
             try {
-                val bitmap = memory.get(uri) ?: readDisk(uri) ?: generate(uri, serverId)
+                // 磁盘命中不回写：旧版每次内存未命中都重新 JPEG 压缩写盘，
+                // 缓存的意义就是只生成一次（Coil/Glide 磁盘缓存同理）
+                var generated = false
+                val bitmap = memory.get(uri) ?: readDisk(uri)
+                    ?: generate(uri, serverId)?.also { generated = true }
                 val targets = synchronized(waiters) { waiters.remove(uri) }.orEmpty()
                 if (bitmap != null) {
                     memory.put(uri, bitmap)
                     failedAt.remove(uri)
-                    writeDisk(uri, bitmap)
+                    if (generated) writeDisk(uri, bitmap)
                     main.post {
                         targets.forEach { (tRef, iRef) ->
                             val tv = tRef.get(); val iv = iRef.get()
@@ -186,7 +192,7 @@ object VideoThumbLoader {
         return try {
             runCatching {
                 if (isLocal) localFrame(uri) else {
-                    val allowNetwork = SettingsStore(app).networkThumbnails
+                    val allowNetwork = settingsStore.networkThumbnails
                     if (allowNetwork) remoteFrame(uri, serverId) else null
                 }
             }.onFailure { DebugLog.log("THUMB", "抽帧异常，退回占位", it) }.getOrNull()
@@ -325,19 +331,20 @@ object VideoThumbLoader {
     /** 采样平均亮度判近黑帧（片头黑场/淡入） */
     internal fun isNearBlack(bitmap: Bitmap): Boolean {
         if (bitmap.isRecycled || bitmap.width == 0 || bitmap.height == 0) return false
-        val pixels = mutableListOf<Int>()
         val stepX = (bitmap.width / 16).coerceAtLeast(1)
         val stepY = (bitmap.height / 9).coerceAtLeast(1)
+        val pixels = IntArray(16 * 9)
+        var n = 0
         var y = stepY / 2
-        while (y < bitmap.height) {
+        while (y < bitmap.height && n < pixels.size) {
             var x = stepX / 2
-            while (x < bitmap.width) {
-                pixels.add(bitmap.getPixel(x, y))
+            while (x < bitmap.width && n < pixels.size) {
+                pixels[n++] = bitmap.getPixel(x, y)
                 x += stepX
             }
             y += stepY
         }
-        return ThumbLogic.isNearBlack(pixels.toIntArray())
+        return ThumbLogic.isNearBlack(if (n == pixels.size) pixels else pixels.copyOf(n))
     }
 
     /**

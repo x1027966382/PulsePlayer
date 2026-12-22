@@ -597,6 +597,9 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
      * 自适应竖屏：竖屏+适应模式画面按视频宽高比完整适配（不拉伸不裁切），
      * 居中于控制区上方空间，控制区紧贴画面下方；横屏/填充/拉伸全屏叠加。
      */
+    private var lastPausedIcon: Boolean? = null
+    private var lastPosText: String? = null
+    private var lastDurText: String? = null
     private var lastSurfaceKey = ""
     private fun applyAdaptiveSurface(instance: MPVLib) {
         val portrait = resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
@@ -644,12 +647,23 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val duration = instance.getPropertyDouble("duration") ?: 0.0
         val paused = instance.getPropertyBoolean("pause") ?: false
         val eof = instance.getPropertyBoolean("eof-reached") ?: false
-        binding.btnMpvPlayPause.setImageResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause)
+        if (paused != lastPausedIcon) {
+            lastPausedIcon = paused
+            binding.btnMpvPlayPause.setImageResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause)
+        }
         if (!seeking && duration > 0) {
             binding.mpvSeek.progress = (position / duration * 1000).toInt().coerceIn(0, 1000)
         }
-        binding.tvMpvPosition.text = formatTime(position)
-        binding.tvMpvDuration.text = if (duration > 0) formatTime(duration) else "--:--"
+        val posText = formatTime(position)
+        if (posText != lastPosText) {
+            lastPosText = posText
+            binding.tvMpvPosition.text = posText
+        }
+        val durText = if (duration > 0) formatTime(duration) else "--:--"
+        if (durText != lastDurText) {
+            lastDurText = durText
+            binding.tvMpvDuration.text = durText
+        }
         if (sleepDeadlineMs > 0 && System.currentTimeMillis() >= sleepDeadlineMs) {
             sleepDeadlineMs = 0L
             sleepMinutes = 0
@@ -684,6 +698,8 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
+        indicatorRunnable?.let { handler.removeCallbacks(it) }
+        runCatching { binding.mpvSurface.holder.removeCallback(this) }
         castControl?.stop()
         castProxy?.stop()
         mpv?.let { instance ->

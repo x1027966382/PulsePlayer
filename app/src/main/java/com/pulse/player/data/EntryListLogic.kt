@@ -28,8 +28,8 @@ object EntryListLogic {
                 it.folder.contains(query, ignoreCase = true)
         }
 
-        val pinned = filtered.filter { it.uri == pinnedUri }
-        val rest = filtered.filterNot { it.uri == pinnedUri }
+        // 一次 partition 代替两次 filter 遍历
+        val (pinned, rest) = filtered.partition { it.uri == pinnedUri }
         val sorted = when (sortMode) {
             SORT_TIME -> rest.sortedWith(
                 if (ascending) {
@@ -45,15 +45,19 @@ object EntryListLogic {
                     compareByDescending<MediaEntry> { it.isDirectory }.thenByDescending { it.size }
                 }
             )
-            else -> rest.sortedWith(
-                if (ascending) {
-                    compareByDescending<MediaEntry> { it.isDirectory }
-                        .thenByDescending { it.name.lowercase() }
+            else -> {
+                // lowercase 只算一次：写在 comparator 里每次比较都分配新字符串，
+                // 大库排序是 O(n log n) 次分配。装饰-排序-去装饰，顺序与原来一致（稳定排序）
+                val keyed = rest.map { it to it.name.lowercase() }
+                val cmp = if (ascending) {
+                    compareByDescending<Pair<MediaEntry, String>> { it.first.isDirectory }
+                        .thenByDescending { it.second }
                 } else {
-                    compareByDescending<MediaEntry> { it.isDirectory }
-                        .thenBy { it.name.lowercase() }
+                    compareByDescending<Pair<MediaEntry, String>> { it.first.isDirectory }
+                        .thenBy { it.second }
                 }
-            )
+                keyed.sortedWith(cmp).map { it.first }
+            }
         }
         return pinned + sorted
     }

@@ -438,7 +438,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (prop == "sid") binding.tvMpvSubtitleValue.text = getString(R.string.subtitle_off)
             if (prop == "aid") binding.tvMpvAudioValue.text = "关"
         } else {
-            instance.setPropertyLong(prop, ids[nextIdx])
+            instance.setPropertyInt(prop, ids[nextIdx].toInt())
             showIndicator("$label ${ids[nextIdx]}")
             if (prop == "sid") binding.tvMpvSubtitleValue.text = "轨${ids[nextIdx]}"
             if (prop == "aid") binding.tvMpvAudioValue.text = "轨${ids[nextIdx]}"

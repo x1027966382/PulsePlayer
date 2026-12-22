@@ -24,7 +24,7 @@ jobs:
         run: yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses
 
       - name: Install Android SDK Platform & Build Tools
-        run: /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+        run: /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
 
       # 固定签名：ci-keystore.p12.b64 是密码加密的 PKCS12（可公开提交），
       # 密码只放在仓库 Secrets（CI_KEYSTORE_PASSWORD / CI_KEY_PASSWORD）。
@@ -56,7 +56,7 @@ jobs:
       - name: Verify Signing Fingerprint
         run: |
           APK=app/build/outputs/apk/release/app-release.apk
-          /usr/local/lib/android/sdk/build-tools/34.0.0/apksigner verify --print-certs "$APK" | tee /tmp/certs.txt
+          /usr/local/lib/android/sdk/build-tools/37.0.0/apksigner verify --print-certs "$APK" | tee /tmp/certs.txt
           grep -qi "3ee5ee51ebad8d44c82aadd3ff3e4665712ddce792ff38720120d311001a853b" /tmp/certs.txt || { echo "::error::Signing fingerprint mismatch, refusing to publish"; exit 1; }
 
       - name: Upload APK as Artifact

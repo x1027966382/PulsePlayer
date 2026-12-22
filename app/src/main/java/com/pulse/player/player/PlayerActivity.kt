@@ -10,7 +10,6 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Typeface
 import android.media.AudioDeviceCallback
 import android.media.MediaMetadata
 import android.media.audiofx.LoudnessEnhancer
@@ -22,23 +21,94 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Rational
-import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.widget.FrameLayout
 import android.view.WindowManager
-import android.view.animation.PathInterpolator
-import android.widget.LinearLayout
-import android.widget.SeekBar
-import android.widget.Space
-import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -56,6 +126,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerNotificationManager
 import androidx.media3.ui.PlayerView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pulse.player.R
 import com.pulse.player.audio.AudioOutputInfo
 import com.pulse.player.audio.AudioRoute
@@ -64,18 +135,19 @@ import com.pulse.player.data.DebugLog
 import com.pulse.player.data.PlaybackStore
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.SettingsStore
-import com.pulse.player.databinding.ActivityPlayerBinding
+import com.pulse.player.net.CastProxyServer
+import com.pulse.player.net.DlnaControl
+import com.pulse.player.net.DlnaDiscovery
+import com.pulse.player.net.Renderer
 import com.pulse.player.playback.FlvIndex
-import com.pulse.player.playback.SoftDecodeLogic
 import com.pulse.player.playback.FlvRemuxEngine
 import com.pulse.player.playback.FlvSession
 import com.pulse.player.playback.FlvStart
 import com.pulse.player.playback.PulseExtractorsFactory
 import com.pulse.player.playback.SchemeDispatchDataSource
-import com.pulse.player.net.CastProxyServer
-import com.pulse.player.net.DlnaControl
-import com.pulse.player.net.DlnaDiscovery
-import com.pulse.player.net.Renderer
+import com.pulse.player.playback.SoftDecodeLogic
+import com.pulse.player.ui.theme.PulseColors
+import com.pulse.player.ui.theme.PulseTheme
 import com.pulse.player.util.TextFormat
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -90,15 +162,20 @@ import kotlin.random.Random
  * - 顶栏「参数」按钮打开实时播放信息面板；倍速改成面板多选
  * - 播放列表：首页带进来的当前列表，支持点选、上一个/下一个、播完自动连播
  * - 无索引 FLV 通过 FlvSession 按需建关键帧表，快进不再回到起点
+ *
+ * Compose 版（阶段4）：AndroidView 嵌入现有 PlayerView（useController=false，
+ * 缓冲转圈/字幕层仍是 PlayerView 子 View），控制层全 Compose 浮层；
+ * 播放器实例仍归 Activity onStart/onStop 生命周期，update 判 !== 才重设
+ * player，onRelease 解绑。不用 media3-ui-compose。业务逻辑不动。
  */
 @UnstableApi
 class PlayerActivity : AppCompatActivity() {
 
-    lateinit var binding: ActivityPlayerBinding
+    /** snapshot state：AndroidView update 靠它感知实例变化并解绑/重绑 */
+    var player: Player? by mutableStateOf(null)
         private set
 
-    var player: Player? = null
-        private set
+    private var playerViewRef: PlayerView? = null
 
     private lateinit var settings: SettingsStore
     private lateinit var playbackStore: PlaybackStore
@@ -111,24 +188,61 @@ class PlayerActivity : AppCompatActivity() {
     private var videoTitle: String = ""
     private var serverId: String? = null
 
-    private var currentSpeed = DEFAULT_SPEED
+    private var currentSpeed by mutableFloatStateOf(DEFAULT_SPEED)
     private var seekDragBase = 0L
     private var seekDragTarget = 0L
     private var gestures: PlayerGestures? = null
-    private var locked = false
+    private var screenLocked by mutableStateOf(false)
     private var resumePosition = 0L
 
-    /** 面板（倍速 / 参数）是否展开，控制栏联动时要跳过 */
-    private var panelsOpen = false
-    private var topBarShown = true
     private var immersive = true // 默认沉浸式全屏，横竖屏一致
+
+    // ---- UI 状态（旧版 View 可见性/文案/图标的等价物）----
+    private enum class Panel { NONE, SPEED, STATS, PLAYLIST, CAST, MORE }
+
+    private var panel by mutableStateOf(Panel.NONE)
+    private var controlsShown by mutableStateOf(true)
+    private var inPip by mutableStateOf(false)
+    private var indicatorText by mutableStateOf<String?>(null)
+    private var errorText by mutableStateOf<String?>(null)
+    private var currentTitle by mutableStateOf("")
+    private var currentKicker by mutableStateOf("")
+    private var repeatModeState by mutableIntStateOf(0)
+    private var resizeModeState by mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+    private var sleepValueText by mutableStateOf("")
+    private var audioValueText by mutableStateOf("")
+    private var subtitleValueText by mutableStateOf("")
+    private var abStatusText by mutableStateOf("")
+    private var castStatusText by mutableStateOf("")
+    private var castStopVisible by mutableStateOf(false)
+    private var castSearchEnabled by mutableStateOf(true)
+    private var castDiagEnabled by mutableStateOf(true)
+    private var castDevices by mutableStateOf<List<Renderer>>(emptyList())
+    private var statsRows by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    private var playlistProgress by mutableStateOf<Map<String, Float>>(emptyMap())
+
+    /**
+     * 进度轮询状态单独隔离：只有进度行读 position/duration/buffered、
+     * 播放键读 playing，250ms tick 只重组这两处，不牵动顶栏/面板/快捷行。
+     */
+    private class ProgressState {
+        var positionMs by mutableLongStateOf(0L)
+        var durationMs by mutableLongStateOf(0L)
+        var bufferedMs by mutableLongStateOf(0L)
+        var playing by mutableStateOf(false)
+        var dragFraction by mutableStateOf<Float?>(null)
+    }
+
+    private val progress = ProgressState()
+
+    private fun panelsOpen(): Boolean = panel != Panel.NONE
 
     /** 实时读取速率与丢帧统计，由 AnalyticsListener 更新 */
     private var readBps = 0L
     private var droppedFrames = 0
 
     /** 当前声音输出设备（本机扬声器 / 蓝牙 / 有线…） */
-    private var audioOutput: AudioOutputInfo? = null
+    private var audioOutput by mutableStateOf<AudioOutputInfo?>(null)
     private var audioCallback: AudioDeviceCallback? = null
 
     /** 原生模式下无索引 FLV 的按需关键帧索引 */
@@ -136,7 +250,7 @@ class PlayerActivity : AppCompatActivity() {
 
     /** 转码兼容模式：实时转封装引擎 + 自建时间轴 */
     private var remux: FlvRemuxEngine? = null
-    private var remuxMode = false
+    private var remuxMode by mutableStateOf(false)
     private var remuxOverride: Boolean? = null
     private var remuxBaseMs = 0L
     /** 最近一次可信的绝对位置；转封装流重建期间播放器时间不可靠，用它保住断点 */
@@ -144,7 +258,7 @@ class PlayerActivity : AppCompatActivity() {
     private var pendingResumeMs = 0L
     private var forceResumeMs = 0L
     private var remuxSubtitle: MediaItem.SubtitleConfiguration? = null
-    private var isFlvFile = false
+    private var isFlvFile by mutableStateOf(false)
     private var softDecodeFallbackTried = false
     /** 播放器当前挂的是 FlvRemuxDataSource 输出的流（首帧挂的是原生流） */
     private var remuxStreamActive = false
@@ -154,7 +268,7 @@ class PlayerActivity : AppCompatActivity() {
     private var seekGeneration = 0
 
     /** A-B 片段循环：设好 A、B 点后开启，越过 B 自动跳回 A */
-    private var abLoop = false
+    private var abLoop by mutableStateOf(false)
     private var abA = -1L
     private var abB = -1L
     private var abPending = false
@@ -162,7 +276,6 @@ class PlayerActivity : AppCompatActivity() {
     /** DLNA 投屏：当前连接的渲染器控制 + 手机中转代理（远程文件用） */
     private var castControl: DlnaControl? = null
     private var castProxy: CastProxyServer? = null
-    private var castDiscovered: List<Renderer> = emptyList()
     private var castRendererName: String = ""
 
     /** 音量增强（LoudnessEnhancer，设置开启时挂到音频会话上） */
@@ -172,7 +285,7 @@ class PlayerActivity : AppCompatActivity() {
     private var playlistUris: MutableList<String> = mutableListOf()
     private var playlistTitles: MutableList<String> = mutableListOf()
     private var playlistServers: MutableList<String> = mutableListOf()
-    private var playlistIndex = 0
+    private var playlistIndex by mutableIntStateOf(0)
 
     /** 媒体会话 + 通知栏控制（前台 / PiP 下生效；真正的后台服务播放见后续项） */
     private var mediaSession: MediaSession? = null
@@ -188,17 +301,17 @@ class PlayerActivity : AppCompatActivity() {
 
     private val indicatorHandler = Handler(Looper.getMainLooper())
 
-    /** UI v3.11 动效：面板弹出用回弹插值，渐隐渐显用顺滑插值 */
-    private val interpPop by lazy { PathInterpolator(0.34f, 1.4f, 0.64f, 1f) }
-    private val interpSmooth by lazy { PathInterpolator(0.4f, 0f, 0.2f, 1f) }
     private val statsHandler = Handler(Looper.getMainLooper())
-    private val hideIndicator = Runnable { binding.tvIndicator.visibility = View.GONE }
+    private val hideIndicator = Runnable { indicatorText = null }
     private val refreshStats = object : Runnable {
         override fun run() {
-            if (binding.statsPanel.visibility != View.VISIBLE) return
+            if (panel != Panel.STATS) return
             renderStats()
             statsHandler.postDelayed(this, 900)
         }
+    }
+    private val hideControlsRunnable = Runnable {
+        if (!screenLocked && !panelsOpen() && !seekDragging && !inPip) hideControls()
     }
     private val saveProgress = object : Runnable {
         override fun run() {
@@ -249,7 +362,6 @@ class PlayerActivity : AppCompatActivity() {
     private val speedOptions = floatArrayOf(
         0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f
     )
-    private val speedChips = mutableListOf<TextView>()
 
     private val subtitlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) applySubtitle(uri)
@@ -276,8 +388,6 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityPlayerBinding.inflate(layoutInflater)
-        setContentView(binding.root)
 
         settings = SettingsStore(this)
         playbackStore = PlaybackStore(this)
@@ -291,90 +401,52 @@ class PlayerActivity : AppCompatActivity() {
         if (settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        hideSystemBars()
-        applyCutoutPadding()
         currentSpeed = normalizeSpeed(settings.defaultSpeed)
-
-        binding.tvTitle.text = videoTitle
-        binding.tvKicker.text = kickerText()
-        binding.btnBack.setOnClickListener { finish() }
-        binding.btnSpeed.setOnClickListener { toggleSpeedPanel() }
-        binding.btnPlayPause.setOnClickListener { togglePlayPause() }
-        binding.btnStats.setOnClickListener { toggleStatsPanel() }
-        binding.btnSubtitle.setOnClickListener { pickSubtitle() }
-        binding.btnPip.setOnClickListener { enterPip() }
-        binding.btnLock.setOnClickListener { setLocked(true) }
-        binding.btnUnlock.setOnClickListener { setLocked(false) }
-        binding.btnCloseSpeed.setOnClickListener { closePanels() }
-        binding.btnCloseStats.setOnClickListener { closePanels() }
-        binding.btnClosePlaylist.setOnClickListener { closePanels() }
-        binding.btnCloseCast.setOnClickListener { closePanels() }
-        binding.btnPlaylist.setOnClickListener { togglePlaylistPanel() }
-        binding.btnPrev.setOnClickListener { stepPlaylist(-1) }
-        binding.btnNext.setOnClickListener { stepPlaylist(1) }
-        binding.btnPrevInPanel.setOnClickListener { stepPlaylist(-1) }
-        binding.btnNextInPanel.setOnClickListener { stepPlaylist(1) }
-        binding.btnRepeat.setOnClickListener { cycleRepeat() }
-        binding.btnSetA.setOnClickListener { setAbPoint(true) }
-        binding.btnSetB.setOnClickListener { setAbPoint(false) }
-        binding.btnAbLoop.setOnClickListener { toggleAbLoop() }
-        binding.btnCast.setOnClickListener { openCastPanel() }
-        binding.btnCastSearch.setOnClickListener { searchRenderers() }
-        binding.btnCastStop.setOnClickListener { stopCast() }
-        binding.btnCastDiag.setOnClickListener { runCastDiag() }
-        binding.btnRepeatQuick.setOnClickListener { cycleRepeat() }
-        binding.btnAbQuick.setOnClickListener { toggleAbQuick() }
-        binding.btnMore.setOnClickListener { openMorePanel() }
-        binding.btnCloseMore.setOnClickListener { closePanels() }
-        binding.btnResizeQuick.setOnClickListener { cycleResize() }
-        binding.btnSleepQuick.setOnClickListener { showSleepDialog() }
-        binding.btnAudioQuick.setOnClickListener { showAudioTrackDialog() }
-        binding.btnAbQuickRow.setOnClickListener { toggleAbQuick() }
-        binding.btnStatsQuick.setOnClickListener { toggleStatsPanel() }
-        binding.rowResize.setOnClickListener { cycleResize() }
-        binding.rowSleep.setOnClickListener { showSleepDialog() }
-        binding.rowAudio.setOnClickListener { showAudioTrackDialog() }
-        binding.rowSubtitle.setOnClickListener { showSubtitleTrackDialog() }
-        // 全屏键：点按切换沉浸式全屏（竖屏也生效）；长按旋转横竖屏
-        binding.btnRotate.setOnClickListener { toggleFullscreen() }
-        binding.btnRotate.setOnLongClickListener {
-            val toLandscape = !isLandscape()
-            toggleOrientation()
-            showIndicator(if (toLandscape) "已转到横屏" else "已转到竖屏")
-            true
-        }
-        binding.btnOutput.setOnClickListener {
-            val info = AudioRoute.read(this)
-            applyAudioOutput(info)
-            Toast.makeText(
-                this,
-                getString(R.string.audio_output_toast, info.label),
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        binding.panelsScrim.setOnClickListener { closePanels() }
-
-        hideLegacyTimeBar()
-        setupSeekOverlay()
-
-        binding.playerView.setControllerVisibilityListener(
-            PlayerView.ControllerVisibilityListener { visibility ->
-                if (panelsOpen) {
-                    if (visibility == View.VISIBLE) showTopBar(true)
-                    return@ControllerVisibilityListener
-                }
-                showTopBar(visibility == View.VISIBLE)
-            }
-        )
-
-        updateSpeedLabel()
-        updateStepButtons()
+        // 旧版布局默认值 / 初始同步
+        syncTitleKicker()
         updateRepeatButton()
+        resizeModeState = when (settings.defaultResize) {
+            1 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            2 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        sleepValueText = getString(R.string.sleep_off)
+        audioValueText = getString(R.string.track_auto)
+        subtitleValueText = getString(R.string.subtitle_off)
+        castStatusText = getString(R.string.cast_hint)
         updateAbStatus()
         applyAudioOutput(AudioRoute.read(this))
-        showTopBar(true)
+
+        setContent {
+            PulseTheme {
+                PlayerScreen()
+            }
+        }
+        hideSystemBars()
+        controlsShown = true
+        scheduleHideControls()
         maybeRequestNotificationPermission()
-        gestures = PlayerGestures(this).also { it.attach() }
+        // 手势层在 AndroidView factory 里挂到 PlayerView 上
+    }
+
+    private fun syncTitleKicker() {
+        currentTitle = videoTitle
+        currentKicker = kickerText()
+    }
+
+    /** 任意触摸都重置自动隐藏计时（拖进度/开面板时除外，由各自逻辑接管）。 */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && controlsShown) {
+            scheduleHideControls()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onDestroy() {
+        indicatorHandler.removeCallbacks(hideIndicator)
+        indicatorHandler.removeCallbacks(hideControlsRunnable)
+        statsHandler.removeCallbacks(refreshStats)
+        super.onDestroy()
     }
 
     private fun maybeRequestNotificationPermission() {
@@ -411,17 +483,16 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPictureInPictureModeChanged(isInPiP: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPiP, newConfig)
-        if (isInPiP) closePanels()
-        // 画中画时只留视频画面
-        binding.topGroup.visibility = if (isInPiP) View.GONE else View.VISIBLE
-        binding.scrimTop.visibility = if (isInPiP) View.GONE else View.VISIBLE
-        binding.scrimBottom.visibility = if (isInPiP) View.GONE else View.VISIBLE
-        binding.tvIndicator.visibility = View.GONE
-        binding.lockOverlay.visibility = View.GONE
-        if (isInPiP) binding.seekOverlay.visibility = View.GONE
-        if (!isInPiP) {
-            showTopBar(true)
-            if (locked) binding.lockOverlay.visibility = View.VISIBLE
+        inPip = isInPiP
+        if (isInPiP) {
+            // 画中画时只留视频画面：隐藏全部 overlay，不移除 PlayerView
+            closePanels()
+            cancelHideControls()
+            indicatorText = null
+        } else if (!screenLocked) {
+            showControls()
+        } else {
+            controlsShown = false
         }
     }
 
@@ -543,11 +614,13 @@ class PlayerActivity : AppCompatActivity() {
                     finish()
                 } else {
                     DebugLog.log("UI", "播放错误 code=${error.errorCode}：${error.message}")
+                    errorText = "播放失败"
                     showIndicator("播放失败")
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) errorText = null
                 if (playbackState == Player.STATE_READY) attachVolumeBoostOnce(exo)
                 if (playbackState == Player.STATE_READY && remuxMode) {
                     if (remuxStreamActive) {
@@ -571,15 +644,14 @@ class PlayerActivity : AppCompatActivity() {
             }
         })
 
-        binding.playerView.player = exo
+        // player 状态已在上面赋值，AndroidView update 会把 exo 绑到 PlayerView
         // 应用「播放」组的新设置：默认画面比例 / 跳过静音（音量增强等 READY 后挂音频会话）
-        binding.playerView.resizeMode = when (settings.defaultResize) {
+        resizeModeState = when (settings.defaultResize) {
             1 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             2 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
-        binding.tvResizeValue.text = resizeLabel(binding.playerView.resizeMode)
-        applyAdaptiveLayout()
+        errorText = null
         runCatching { exo.skipSilenceEnabled = settings.skipSilence }
             .onFailure { DebugLog.log("UI", "跳过静音不可用：${it.message}") }
         setupPlaybackSession()
@@ -593,7 +665,6 @@ class PlayerActivity : AppCompatActivity() {
                 showIndicator(getString(R.string.resume_toast))
             }
         }
-        updateModeBadge()
         updateSeekBar()
         indicatorHandler.postDelayed(saveProgress, PROGRESS_SAVE_INTERVAL)
     }
@@ -636,10 +707,14 @@ class PlayerActivity : AppCompatActivity() {
         sleepRunnable?.let { seekHandler.removeCallbacks(it) }
         sleepRunnable = null
         sleepOnEnd = false
+        sleepValueText = getString(R.string.sleep_off)
         teardownPlaybackSession()
-        binding.playerView.player = null
+        // 先解绑再 release（与旧版顺序一致）；player 置 null 后
+        // AndroidView update 也会再判 !== 解绑一次，双保险
+        playerViewRef?.player = null
         player?.release()
         player = null
+        errorText = null
         flvSession?.shutdown()
         flvSession = null
         remux?.shutdown()
@@ -691,9 +766,6 @@ class PlayerActivity : AppCompatActivity() {
      * 系统 TimeBar 依赖 player.duration 与 SeekMap，遇到无索引 FLV 会被直接禁用。
      * 把这几个控件藏掉，统一用自建进度条，避免两条时间轴互相打架。
      */
-    private fun hideLegacyTimeBar() {
-        hideLegacyViews(binding.playerView)
-    }
 
     /** 按资源名遍历，不依赖库包名，避免 nonTransitiveRClass 下查不到 id */
     private fun hideLegacyViews(view: View) {
@@ -706,65 +778,14 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupSeekOverlay() {
-        binding.btnSeekBack.setOnClickListener { performSeek(absolutePosition() - 10_000L) }
-        binding.btnSeekForward.setOnClickListener { performSeek(absolutePosition() + 10_000L) }
-        binding.btnRemuxMode.setOnClickListener { toggleRemuxMode() }
-        // 进度条刻度固定为千分比，不随 duration 变化：v3.6 在索引完成的瞬间把 max
-        // 从 100 改成 2612，若此时用户正在拖（updateSeekBar 因 seekDragging 直接 return），
-        // 拖到一半会被当成几十秒，表现为「拖了又跳回开头」。
-        binding.seekProgress.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
-                if (!fromUser || !seekDragging) return
-                val duration = absoluteDuration()
-                if (duration <= 0L) return
-                val target = progress.toLong() * duration / SEEK_SCALE
-                binding.tvSeekPosition.text = formatTime(target)
-                showIndicator("${formatTime(target)} / ${formatTime(duration)}")
-            }
-
-            override fun onStartTrackingTouch(sb: SeekBar) {
-                seekDragging = true
-                binding.playerView.showController()
-                showTopBar(true)
-            }
-
-            override fun onStopTrackingTouch(sb: SeekBar) {
-                seekDragging = false
-                val duration = absoluteDuration()
-                if (duration > 0L) performSeek(sb.progress.toLong() * duration / SEEK_SCALE)
-            }
-        })
-    }
-
     private fun updateSeekBar() {
-        if (binding.seekProgress.max != SEEK_SCALE) binding.seekProgress.max = SEEK_SCALE
         if (seekDragging) return
         val duration = absoluteDuration()
-        binding.seekProgress.isEnabled = duration > 0L
-        val posText = formatTime(absolutePosition())
-        if (posText != lastSeekPosText) {
-            lastSeekPosText = posText
-            binding.tvSeekPosition.text = posText
-        }
-        if (duration > 0L) {
-            binding.seekProgress.progress =
-                (absolutePosition().toDouble() / duration * SEEK_SCALE).toInt().coerceIn(0, SEEK_SCALE)
-            val buffered = (player?.bufferedPosition ?: 0L).coerceAtLeast(0L) +
-                if (remuxMode) remuxBaseMs else 0L
-            binding.seekProgress.secondaryProgress =
-                (buffered.toDouble() / duration * SEEK_SCALE).toInt().coerceIn(0, SEEK_SCALE)
-            val durText = formatTime(duration)
-            if (durText != lastSeekDurText) {
-                lastSeekDurText = durText
-                binding.tvSeekDuration.text = durText
-            }
-        } else {
-            binding.seekProgress.progress = 0
-            binding.seekProgress.secondaryProgress = 0
-            binding.tvSeekDuration.text =
-                if (remuxMode) getString(R.string.seek_building) else "--:--"
-        }
+        progress.durationMs = duration
+        progress.positionMs = absolutePosition()
+        progress.bufferedMs = (player?.bufferedPosition ?: 0L).coerceAtLeast(0L) +
+            if (remuxMode) remuxBaseMs else 0L
+        progress.playing = isPlaying()
     }
 
     /** 所有入口（进度条 / 双击 / 横向拖 / ±10 秒）都走这里，统一换算成绝对时间 */
@@ -826,7 +847,6 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun onRemuxIndexReady(idx: FlvIndex) {
         if (!remuxMode || player == null) return
-        binding.tvSeekDuration.text = formatTime(idx.durationMs)
         updateSeekBar()
         // 断点续播：索引出来后才能把「上次看到第 30 分钟」换算成关键帧位置
         // 3 秒以内的续播没有意义：locate(≈0) 只会落到文件第一个 tag，
@@ -838,17 +858,6 @@ class PlayerActivity : AppCompatActivity() {
         } else {
             pendingResumeMs = 0L
         }
-    }
-
-    private fun updateModeBadge() {
-        // 图标格：亮铜 = 转码模式，白 = 原生；非 FLV 淡显
-        binding.ivRemuxMode.setColorFilter(
-            if (remuxMode) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
-        )
-        binding.btnRemuxMode.alpha = if (isFlvFile) 1f else 0.45f
-        binding.btnRemuxMode.contentDescription = getString(
-            if (remuxMode) R.string.seek_mode_remux else R.string.seek_mode_native
-        )
     }
 
     /** 播放页右下角的小胶囊：FLV 可以随时在「转码 / 原生」之间切换，出问题有退路 */
@@ -876,26 +885,27 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun isPlaying(): Boolean = player?.isPlaying == true
 
-    private var lastPlayIconPlaying: Boolean? = null
     private var lastMetaTitle: String? = null
     private var lastMetaDuration: Long = -1L
-    private var lastSeekPosText: String? = null
-    private var lastSeekDurText: String? = null
 
     private fun togglePlayPause() {
         val p = player ?: return
         if (p.isPlaying) p.pause() else p.play()
         updatePlayPauseIcon()
-        binding.playerView.showController()
+        showControls()
     }
 
     private fun updatePlayPauseIcon() {
-        val playing = isPlaying()
-        if (lastPlayIconPlaying == playing) return
-        lastPlayIconPlaying = playing
-        binding.btnPlayPause.setImageResource(
-            if (playing) R.drawable.ic_pause else R.drawable.ic_play
-        )
+        progress.playing = isPlaying()
+    }
+
+    /** 错误重试：重新 prepare 当前流并播放（软解兜底路径不走这里） */
+    private fun retryPlayback() {
+        val p = player ?: return
+        errorText = null
+        p.prepare()
+        p.playWhenReady = true
+        showControls()
     }
 
     private fun kickerText(): String {
@@ -936,111 +946,24 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun togglePlaylistPanel() {
-        if (locked) return
-        if (binding.playlistPanel.visibility == View.VISIBLE) {
+        if (screenLocked) return
+        if (panel == Panel.PLAYLIST) {
             closePanels()
             return
         }
         closePanels()
-        renderPlaylist()
-        panelsOpen = true
-        binding.panelsScrim.alpha = 0f
-        binding.panelsScrim.visibility = View.VISIBLE
-        binding.panelsScrim.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-
-        binding.playlistPanel.visibility = View.VISIBLE
-        binding.playlistPanel.alpha = 0f
-        binding.playlistPanel.translationX = dpf(24f)
-        binding.playlistPanel.animate().alpha(1f).translationX(0f).setDuration(220).setInterpolator(interpPop).start()
-
-        binding.playerView.hideController()
-        showTopBar(true)
+        refreshPlaylistProgress()
+        panel = Panel.PLAYLIST
+        cancelHideControls()
     }
 
-    /** 动态铺行：当前项高亮，其它项带已看进度，点一条就切过去 */
-    private fun renderPlaylist() {
-        val container = binding.playlistRows
-        container.removeAllViews()
-        val progress = playbackStore.recents().associate { it.uri to it.progress }
-        var selectedView: View? = null
-
-        playlistUris.forEachIndexed { index, uri ->
-            val selected = index == playlistIndex
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(2f)
-                    bottomMargin = dp(2f)
-                }
-                background = ContextCompat.getDrawable(
-                    this@PlayerActivity,
-                    if (selected) R.drawable.bg_playlist_selected else R.drawable.bg_playlist_normal
-                )
-                setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
-                isClickable = true
-            }
-
-            row.addView(TextView(this).apply {
-                text = "%02d".format(index + 1)
-                textSize = 11f
-                typeface = Typeface.MONOSPACE
-                setTextColor(if (selected) 0xFFC8803C.toInt() else 0x66FFFFFF.toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    dp(26f), LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            })
-
-            row.addView(TextView(this).apply {
-                text = playlistTitles.getOrElse(index) { "未命名" }.ifBlank { "未命名" }
-                textSize = 12f
-                if (selected) setTypeface(null, Typeface.BOLD)
-                setTextColor(if (selected) 0xFFFFFFFF.toInt() else 0xD9FFFFFF.toInt())
-                setSingleLine(true)
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                )
-            })
-
-            val badge = if (selected) {
-                getString(R.string.playlist_now)
-            } else {
-                progress[uri]?.takeIf { it > 0.01f }?.let { "${(it * 100).toInt()}%" }.orEmpty()
-            }
-            row.addView(TextView(this).apply {
-                text = badge
-                textSize = 10f
-                setTextColor(if (selected) 0xFFC8803C.toInt() else 0x66FFFFFF.toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            })
-
-            row.setOnClickListener { playAt(index) }
-            container.addView(row)
-            if (selected) selectedView = row
-        }
-
-        binding.tvPlaylistCount.text = getString(
-            R.string.playlist_count, playlistUris.size, playlistIndex + 1
-        )
-        binding.tvPlaylistHint.visibility =
-            if (playlistUris.size <= 1) View.VISIBLE else View.GONE
-        updateStepButtons()
-        selectedView?.let { view ->
-            binding.playlistScroll.post {
-                binding.playlistScroll.smoothScrollTo(0, view.top)
-            }
-        }
+    /** 当前项高亮、其它项带已看进度由组合派生；打开面板时刷新一次进度快照 */
+    private fun refreshPlaylistProgress() {
+        playlistProgress = playbackStore.recents().associate { it.uri to it.progress }
     }
 
     private fun stepPlaylist(delta: Int) {
-        if (locked) return
+        if (screenLocked) return
         val target = playlistIndex + delta
         if (target !in playlistUris.indices) {
             Toast.makeText(
@@ -1084,11 +1007,10 @@ class PlayerActivity : AppCompatActivity() {
         updateRepeatButton()
         val nextRemuxMode = isFlvFile && (remuxOverride ?: settings.flvRemux)
 
-        binding.tvTitle.text = videoTitle
-        binding.tvKicker.text = kickerText()
+        syncTitleKicker()
+        errorText = null
         droppedFrames = 0
         readBps = 0L
-        updateStepButtons()
 
         // 只要涉及转码模式（进或出）就必须重建：引擎绑定了具体 URI，不能只换 MediaItem
         val canReuse = p != null && !nextRemuxMode && !remuxMode && oldServer == serverId
@@ -1102,7 +1024,6 @@ class PlayerActivity : AppCompatActivity() {
             p.setPlaybackSpeed(currentSpeed)
             p.prepare()
             p.playWhenReady = true
-            updateModeBadge()
             updateSeekBar()
         } else if (p != null) {
             // 转码引擎绑定了具体 URI 和服务器凭据，换片/换 NAS 一律重建
@@ -1110,15 +1031,6 @@ class PlayerActivity : AppCompatActivity() {
             initPlayer()
         }
         showIndicator("${playlistIndex + 1}/${playlistUris.size} · $videoTitle")
-    }
-
-    private fun updateStepButtons() {
-        val canPrev = playlistIndex > 0
-        val canNext = playlistIndex < playlistUris.lastIndex
-        binding.btnPrev.alpha = if (canPrev) 1f else 0.35f
-        binding.btnNext.alpha = if (canNext) 1f else 0.35f
-        binding.btnPrevInPanel.alpha = if (canPrev) 1f else 0.4f
-        binding.btnNextInPanel.alpha = if (canNext) 1f else 0.4f
     }
 
     // ------------------------------------------------------------ 倍速（面板多选）
@@ -1129,109 +1041,34 @@ class PlayerActivity : AppCompatActivity() {
     private fun formatSpeed(value: Float): String = PlayerFormat.formatSpeed(value)
 
     private fun toggleSpeedPanel() {
-        if (locked) return
-        if (binding.speedPanel.visibility == View.VISIBLE) {
+        if (screenLocked) return
+        if (panel == Panel.SPEED) {
             closePanels()
             return
         }
         closePanels()
-        buildSpeedGrid()
-        panelsOpen = true
-        binding.panelsScrim.alpha = 0f
-        binding.panelsScrim.visibility = View.VISIBLE
-        binding.panelsScrim.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-
-        binding.speedPanel.visibility = View.VISIBLE
-        binding.speedPanel.alpha = 0f
-        binding.speedPanel.translationY = dpf(28f)
-        binding.speedPanel.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(interpPop).start()
-
-        binding.playerView.hideController()
-        showTopBar(true)
-    }
-
-    private fun buildSpeedGrid() {
-        val grid = binding.speedGrid
-        grid.removeAllViews()
-        speedChips.clear()
-        speedOptions.toList().chunked(SPEED_COLUMNS).forEach { rowValues ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
-            rowValues.forEach { row.addView(makeSpeedChip(it)) }
-            // 最后一排不够 5 个，用空白占位，保证每格等宽
-            repeat(SPEED_COLUMNS - rowValues.size) {
-                row.addView(Space(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, dp(1f), 1f)
-                })
-            }
-            grid.addView(row)
-        }
-        binding.tvSpeedCurrent.text = "当前 ${formatSpeed(currentSpeed)}"
-    }
-
-    private fun makeSpeedChip(value: Float): TextView = TextView(this).apply {
-        text = formatSpeed(value)
-        gravity = Gravity.CENTER
-        textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
-        setTextColor(ContextCompat.getColorStateList(this@PlayerActivity, R.color.speed_chip_text))
-        background = ContextCompat.getDrawable(this@PlayerActivity, R.drawable.bg_speed_chip)
-        isSelected = abs(value - currentSpeed) < 0.001f
-        layoutParams = LinearLayout.LayoutParams(0, dp(42f), 1f).apply {
-            marginStart = dp(3f)
-            marginEnd = dp(3f)
-            topMargin = dp(3f)
-            bottomMargin = dp(3f)
-        }
-        setOnClickListener { applySpeed(value) }
-        speedChips += this
+        panel = Panel.SPEED
+        cancelHideControls()
     }
 
     private fun applySpeed(value: Float) {
         currentSpeed = value
         player?.setPlaybackSpeed(value)
-        updateSpeedLabel()
         closePanels()
         showIndicator("倍速 ${formatSpeed(value)}")
-    }
-
-    private fun updateSpeedLabel() {
-        // 倍速纯图标：非 1.0 时亮铜提示，数值在倍速面板/指示器看
-        binding.btnSpeed.setColorFilter(
-            if (abs(currentSpeed - 1.0f) < 0.001f) 0xFFFFFFFF.toInt() else 0xFFC8803C.toInt()
-        )
-        binding.btnSpeed.contentDescription = formatSpeed(currentSpeed)
-        speedChips.forEachIndexed { index, chip ->
-            chip.isSelected = abs(speedOptions[index] - currentSpeed) < 0.001f
-        }
     }
 
     // ------------------------------------------------------------ 播放信息面板
 
     private fun toggleStatsPanel() {
-        if (locked) return
-        if (binding.statsPanel.visibility == View.VISIBLE) {
+        if (screenLocked) return
+        if (panel == Panel.STATS) {
             closePanels()
             return
         }
         closePanels()
-        panelsOpen = true
-        binding.panelsScrim.alpha = 0f
-        binding.panelsScrim.visibility = View.VISIBLE
-        binding.panelsScrim.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-
-        binding.statsPanel.visibility = View.VISIBLE
-        binding.statsPanel.alpha = 0f
-        binding.statsPanel.translationY = -dpf(12f)
-        binding.statsPanel.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(interpPop).start()
-
-        binding.playerView.hideController()
-        showTopBar(true)
+        panel = Panel.STATS
+        cancelHideControls()
         renderStats()
         statsHandler.removeCallbacks(refreshStats)
         statsHandler.postDelayed(refreshStats, 900)
@@ -1239,21 +1076,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun closePanels() {
         statsHandler.removeCallbacks(refreshStats)
-        binding.statsPanel.visibility = View.GONE
-        binding.statsPanel.alpha = 1f
-        binding.speedPanel.visibility = View.GONE
-        binding.speedPanel.alpha = 1f
-        binding.playlistPanel.visibility = View.GONE
-        binding.playlistPanel.alpha = 1f
-        binding.playlistPanel.translationX = 0f
-        binding.castPanel.visibility = View.GONE
-        binding.castPanel.alpha = 1f
-        binding.morePanel.visibility = View.GONE
-        binding.morePanel.alpha = 1f
-        binding.panelsScrim.visibility = View.GONE
-        panelsOpen = false
+        panel = Panel.NONE
         // 关掉面板后把控制栏带回来，3.5 秒后一起自动隐藏
-        binding.playerView.showController()
+        showControls()
     }
 
     /** 把当前播放器的真实状态铺成一张参数表 */
@@ -1329,32 +1154,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun fillStats(rows: List<Pair<String, String>>) {
-        val container = binding.statsRows
-        container.removeAllViews()
-        rows.forEach { (label, value) ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                setPadding(0, dp(4f), 0, dp(4f))
-            }
-            row.addView(TextView(this).apply {
-                text = label
-                textSize = 11f
-                setTextColor(0x8CFFFFFF.toInt())
-                layoutParams = LinearLayout.LayoutParams(dp(64f), LinearLayout.LayoutParams.WRAP_CONTENT)
-            })
-            row.addView(TextView(this).apply {
-                text = value
-                textSize = 11.5f
-                typeface = Typeface.MONOSPACE
-                setTextColor(0xF2FFFFFF.toInt())
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            container.addView(row)
-        }
+        statsRows = rows
     }
 
     private fun codecLabel(format: Format): String = PlayerLabels.codecLabel(format)
@@ -1369,31 +1169,27 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun bitrateLabel(bps: Int): String = PlayerFormat.bitrateLabel(bps)
 
-    // ------------------------------------------------------------ 顶栏 / 系统栏动画
+    // ------------------------------------------------------------ 控制浮层 / 系统栏动画
 
-    private fun showTopBar(show: Boolean) {
-        // 顶栏 + 音频/旋转快捷行一起动，避免一半留一半走
-        val bar = binding.topGroup
-        topBarShown = show
-        bar.animate().cancel()
-        binding.scrimTop.animate().cancel()
-        binding.scrimBottom.animate().cancel()
-        if (show) {
-            bar.visibility = View.VISIBLE
-            bar.animate().alpha(1f).translationY(0f).setDuration(200).setInterpolator(interpSmooth).start()
-            binding.scrimTop.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-            binding.scrimBottom.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-            if (!locked) binding.seekOverlay.visibility = View.VISIBLE
-        } else {
-            bar.animate().alpha(0f).translationY(-dpf(16f)).setDuration(200).setInterpolator(interpSmooth)
-                .withEndAction { if (!topBarShown) bar.visibility = View.GONE }
-                .start()
-            binding.scrimTop.animate().alpha(0f).setDuration(160).setInterpolator(interpSmooth).start()
-            binding.scrimBottom.animate().alpha(0f).setDuration(160).setInterpolator(interpSmooth).start()
-            // 正在拖进度条时别把条收走
-            if (!seekDragging) binding.seekOverlay.visibility = View.GONE
+    private fun showControls() {
+        controlsShown = true
+        scheduleHideControls()
+    }
+
+    private fun hideControls() {
+        controlsShown = false
+        cancelHideControls()
+    }
+
+    private fun scheduleHideControls() {
+        cancelHideControls()
+        if (controlsShown && !screenLocked && !panelsOpen() && !inPip) {
+            indicatorHandler.postDelayed(hideControlsRunnable, 3500L)
         }
     }
+
+    private fun cancelHideControls() =
+        indicatorHandler.removeCallbacks(hideControlsRunnable)
 
     private fun toggleOrientation() {
         requestedOrientation =
@@ -1405,64 +1201,27 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        // manifest 已声明 configChanges，旋转不重建 Activity/播放器，只重算布局
-        applyAdaptiveLayout()
-    }
-
-    /**
-     * 全屏布局（横竖屏一致）：视频区占满整个屏幕，画面由 PlayerView
-     * 按宽高比完整适配居中（竖版占满、横版占满宽垂直居中，不拉伸不裁切）；
-     * 控制区浮层叠加在画面下方并自动隐藏，不再预留高度把视频压小留黑。
-     */
-    private fun applyAdaptiveLayout() {
-        val metrics = resources.displayMetrics
-        val pvParams = binding.playerView.layoutParams as FrameLayout.LayoutParams
-        pvParams.width = FrameLayout.LayoutParams.MATCH_PARENT
-        pvParams.height = FrameLayout.LayoutParams.MATCH_PARENT
-        pvParams.gravity = Gravity.CENTER
-        pvParams.topMargin = 0
-        binding.playerView.layoutParams = pvParams
-        val seekParams = binding.seekOverlay.layoutParams as FrameLayout.LayoutParams
-        seekParams.gravity = Gravity.BOTTOM
-        seekParams.topMargin = 0
-        seekParams.bottomMargin = (14 * metrics.density).toInt()
-        binding.seekOverlay.layoutParams = seekParams
-        binding.scrimBottom.visibility = View.VISIBLE
-    }
 
     /** 全屏键：切换沉浸式（隐藏/显示状态栏与导航栏），竖屏同样生效。 */
     private fun toggleFullscreen() {
         immersive = !immersive
-        ImmersiveFullscreen.apply(this, binding.root, immersive)
+        ImmersiveFullscreen.apply(this, window.decorView, immersive)
         showIndicator(if (immersive) "全屏" else "退出全屏")
-        if (immersive) binding.playerView.showController() else showTopBar(true)
+        showControls()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // 对话框/系统手势后焦点回来，恢复沉浸式，避免系统栏赖着不走
-        if (hasFocus && immersive) ImmersiveFullscreen.apply(this, binding.root, true)
+        if (hasFocus && immersive) ImmersiveFullscreen.apply(this, window.decorView, true)
     }
 
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    /** 顶栏胶囊：一眼看出声音是从本机还是蓝牙出来 */
+    /** 顶栏胶囊：一眼看出声音是从本机还是蓝牙出来（图标由组合按 kind 派生） */
     private fun applyAudioOutput(info: AudioOutputInfo) {
         audioOutput = info
-        binding.btnOutput.contentDescription = info.label
-        binding.ivOutput.setImageResource(
-            when (info.kind) {
-                OutputKind.BLUETOOTH -> R.drawable.ic_audio_bluetooth
-                OutputKind.WIRED, OutputKind.USB -> R.drawable.ic_audio_headset
-                else -> R.drawable.ic_audio_speaker
-            }
-        )
-        binding.ivOutput.setColorFilter(
-            if (info.isBluetooth) 0xFFF5F2EB.toInt() else 0xFFFFFFFF.toInt()
-        )
     }
 
     private fun pickSubtitle() {
@@ -1521,16 +1280,12 @@ class PlayerActivity : AppCompatActivity() {
     /** 锁定后屏蔽手势和控制栏，只留一个解锁小按钮 */
     private fun setLocked(value: Boolean) {
         if (value) closePanels()
-        locked = value
-        binding.lockOverlay.visibility = if (value) View.VISIBLE else View.GONE
-        binding.playerView.useController = !value
+        screenLocked = value
         if (value) {
-            binding.playerView.hideController()
-            showTopBar(false)
-            binding.seekOverlay.visibility = View.GONE
+            controlsShown = false
+            cancelHideControls()
         } else {
-            binding.playerView.showController()
-            showTopBar(true)
+            showControls()
         }
         gestures?.isLocked = value
         showIndicator(if (value) "已锁定" else "已解锁")
@@ -1539,13 +1294,12 @@ class PlayerActivity : AppCompatActivity() {
     // ------------------------------------------------------------ 手势回调（PlayerGestures 调用）
 
     fun toggleControls() {
-        if (locked) return
-        if (panelsOpen) {
+        if (screenLocked) return
+        if (panelsOpen()) {
             closePanels()
             return
         }
-        val view = binding.playerView
-        if (view.isControllerFullyVisible) view.hideController() else view.showController()
+        if (controlsShown) hideControls() else showControls()
     }
 
     fun onSeekDragStart() {
@@ -1586,7 +1340,7 @@ class PlayerActivity : AppCompatActivity() {
 
     /** 长按画面临时 2 倍速 */
     fun startLongPressSpeed() {
-        if (!settings.longPressSpeed || locked) return
+        if (!settings.longPressSpeed || screenLocked) return
         player?.setPlaybackSpeed(2f)
         showIndicator("2 倍速播放中")
     }
@@ -1598,44 +1352,22 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     fun showIndicator(text: String) {
-        binding.tvIndicator.text = text
-        binding.tvIndicator.visibility = View.VISIBLE
-        binding.tvIndicator.animate().cancel()
-        binding.tvIndicator.alpha = 0f
-        binding.tvIndicator.animate().alpha(1f).setDuration(120).start()
+        indicatorText = text
         indicatorHandler.removeCallbacks(hideIndicator)
         indicatorHandler.postDelayed(hideIndicator, 1200)
     }
 
     fun hideIndicatorNow() {
         indicatorHandler.removeCallbacks(hideIndicator)
-        binding.tvIndicator.visibility = View.GONE
+        indicatorText = null
     }
 
     // ------------------------------------------------------------ 系统栏 / 时间
 
-    /** 刘海屏上把顶栏往下让一点，别压在摄像头下面 */
-    private fun applyCutoutPadding() {
-        ViewCompat.setOnApplyWindowInsetsListener(binding.topBar) { view, insets ->
-            val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            view.setPadding(
-                dp(10f) + cut.left,
-                dp(10f) + cut.top,
-                dp(12f) + cut.right,
-                view.paddingBottom
-            )
-            insets
-        }
-    }
-
     private fun hideSystemBars() {
         immersive = true
-        ImmersiveFullscreen.apply(this, binding.root, true)
+        ImmersiveFullscreen.apply(this, window.decorView, true)
     }
-
-    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun dpf(value: Float): Float = value * resources.displayMetrics.density
 
     private fun formatTime(ms: Long): String = PlayerFormat.formatTime(ms)
 
@@ -1688,20 +1420,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun updateAbStatus() {
-        binding.tvAbStatus.text = when {
+        abStatusText = when {
             abA >= 0 && abB > abA -> "A ${formatTime(abA)} · B ${formatTime(abB)}"
             abA >= 0 -> "A ${formatTime(abA)}"
             else -> ""
         }
-        binding.btnAbLoop.setTextColor(if (abLoop) 0xFFC8803C.toInt() else 0xFFF5F2EB.toInt())
-        updateAbQuick()
-    }
-
-    /** 同步更多面板的 AB 图标（亮铜 = 正在循环） */
-    private fun updateAbQuick() {
-        binding.ivAbQuick.setColorFilter(
-            if (abLoop) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
-        )
+        // AB 图标/按钮亮铜与否由组合按 abLoop 派生
     }
 
     /** 快捷栏 AB 按钮：已设 A/B 直接开关循环；没设则引导去进度条上设点 */
@@ -1725,7 +1449,7 @@ class PlayerActivity : AppCompatActivity() {
         playbackStore.saveProgress(videoUri, videoTitle, serverId, 0L, absoluteDuration())
         if (sleepOnEnd) {
             sleepOnEnd = false
-            binding.tvSleepValue.text = getString(R.string.sleep_off)
+            sleepValueText = getString(R.string.sleep_off)
             showIndicator(getString(R.string.sleep_done))
             if (settings.autoFinishOnEnd) finish()
             return
@@ -1774,109 +1498,39 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun updateRepeatButton() {
-        val label = when (settings.repeatMode) {
-            1 -> R.string.repeat_all
-            2 -> R.string.repeat_one
-            3 -> R.string.repeat_shuffle
-            else -> R.string.repeat_off
-        }
-        binding.btnRepeat.setText(label)
-        binding.btnRepeat.setTextColor(
-            if (settings.repeatMode != 0) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
-        )
-        // 快捷行循环纯图标：模式靠图标形态 + 亮铜区分，切换时指示器报名称
-        binding.btnRepeatQuick.setImageResource(
-            when (settings.repeatMode) {
-                2 -> R.drawable.ic_repeat_one
-                3 -> R.drawable.ic_shuffle
-                else -> R.drawable.ic_repeat
-            }
-        )
-        binding.btnRepeatQuick.setColorFilter(
-            if (settings.repeatMode != 0) 0xFFC8803C.toInt() else 0xFFFFFFFF.toInt()
-        )
-        binding.btnRepeatQuick.alpha = if (settings.repeatMode != 0) 1f else 0.75f
+        // 循环图标/文案/亮铜由组合按 repeatModeState 派生
+        repeatModeState = settings.repeatMode
     }
 
     // ------------------------------------------------------------ DLNA 投屏
 
     private fun openCastPanel() {
-        if (locked) return
-        if (binding.playlistPanel.visibility == View.VISIBLE) closePanels()
+        if (screenLocked) return
         closePanels()
-        binding.castDevices.removeAllViews()
+        castDevices = emptyList()
         if (castControl != null) {
-            binding.tvCastStatus.text = getString(R.string.cast_playing, castRendererName)
-            binding.btnCastStop.visibility = View.VISIBLE
+            castStatusText = getString(R.string.cast_playing, castRendererName)
+            castStopVisible = true
         } else {
-            binding.tvCastStatus.text = getString(R.string.cast_hint)
-            binding.btnCastStop.visibility = View.GONE
+            castStatusText = getString(R.string.cast_hint)
+            castStopVisible = false
         }
-        panelsOpen = true
-        binding.panelsScrim.alpha = 0f
-        binding.panelsScrim.visibility = View.VISIBLE
-        binding.panelsScrim.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-
-        binding.castPanel.visibility = View.VISIBLE
-        binding.castPanel.alpha = 0f
-        binding.castPanel.translationX = dpf(24f)
-        binding.castPanel.animate().alpha(1f).translationX(0f).setDuration(220).setInterpolator(interpPop).start()
-
-        binding.playerView.hideController()
-        showTopBar(true)
+        panel = Panel.CAST
+        cancelHideControls()
     }
 
     private fun searchRenderers() {
-        binding.tvCastStatus.text = getString(R.string.cast_searching)
-        binding.btnCastSearch.isEnabled = false
+        castStatusText = getString(R.string.cast_searching)
+        castSearchEnabled = false
         Thread {
             val list = DlnaDiscovery.discover()
             runOnUiThread {
-                binding.btnCastSearch.isEnabled = true
-                castDiscovered = list
-                binding.tvCastStatus.text = if (list.isEmpty())
+                castSearchEnabled = true
+                castStatusText = if (list.isEmpty())
                     getString(R.string.cast_none) else "找到 ${list.size} 台设备"
-                renderCastDevices(list)
+                castDevices = list
             }
         }.start()
-    }
-
-    private fun renderCastDevices(list: List<Renderer>) {
-        val container = binding.castDevices
-        container.removeAllViews()
-        list.forEach { r ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(4f); bottomMargin = dp(4f) }
-                background = ContextCompat.getDrawable(
-                    this@PlayerActivity, R.drawable.bg_playlist_normal
-                )
-                setPadding(dp(10f), dp(12f), dp(10f), dp(12f))
-                isClickable = true
-            }
-            row.addView(TextView(this).apply {
-                text = r.name.ifBlank { r.ip }
-                textSize = 13f
-                setTextColor(0xFFFFFFFF.toInt())
-                setSingleLine(true)
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            row.addView(TextView(this).apply {
-                text = r.ip
-                textSize = 10f
-                setTextColor(0x66FFFFFF.toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            })
-            row.setOnClickListener { startCast(r) }
-            container.addView(row)
-        }
     }
 
     private fun startCast(renderer: Renderer) {
@@ -1899,8 +1553,8 @@ class PlayerActivity : AppCompatActivity() {
         if (ok) control.play()
         castControl = control
         castRendererName = renderer.name
-        binding.tvCastStatus.text = getString(R.string.cast_playing, renderer.name)
-        binding.btnCastStop.visibility = View.VISIBLE
+        castStatusText = getString(R.string.cast_playing, renderer.name)
+        castStopVisible = true
         showIndicator(getString(R.string.cast_connecting, renderer.name))
         DebugLog.log(
             "DLNA",
@@ -1919,20 +1573,20 @@ class PlayerActivity : AppCompatActivity() {
         castProxy?.stop()
         castProxy = null
         castRendererName = ""
-        binding.btnCastStop.visibility = View.GONE
-        binding.tvCastStatus.text = getString(R.string.cast_disconnected)
+        castStopVisible = false
+        castStatusText = getString(R.string.cast_disconnected)
         showIndicator(getString(R.string.cast_disconnected))
         player?.play()
     }
 
     /** 一键自检：网络 / 组播 / 设备发现，结果弹窗展示，方便真机联调 */
     private fun runCastDiag() {
-        binding.btnCastDiag.isEnabled = false
-        binding.tvCastStatus.text = getString(R.string.cast_diag_running)
+        castDiagEnabled = false
+        castStatusText = getString(R.string.cast_diag_running)
         Thread {
             val report = DlnaDiscovery.diagnose()
             runOnUiThread {
-                binding.btnCastDiag.isEnabled = true
+                castDiagEnabled = true
                 MaterialAlertDialogBuilder(this@PlayerActivity)
                     .setTitle(R.string.cast_diag_title)
                     .setMessage(report)
@@ -2064,24 +1718,15 @@ class PlayerActivity : AppCompatActivity() {
     // ------------------------------------------------------------ 更多面板：画面 / 睡眠 / 轨道
 
     private fun openMorePanel() {
-        if (locked) return
-        if (binding.morePanel.visibility == View.VISIBLE) {
+        if (screenLocked) return
+        if (panel == Panel.MORE) {
             closePanels()
             return
         }
         closePanels()
         refreshTrackValues()
-        binding.tvResizeValue.text = resizeLabel(binding.playerView.resizeMode)
-        panelsOpen = true
-        binding.panelsScrim.alpha = 0f
-        binding.panelsScrim.visibility = View.VISIBLE
-        binding.panelsScrim.animate().alpha(1f).setDuration(160).setInterpolator(interpSmooth).start()
-        binding.morePanel.visibility = View.VISIBLE
-        binding.morePanel.alpha = 0f
-        binding.morePanel.translationX = dpf(24f)
-        binding.morePanel.animate().alpha(1f).translationX(0f).setDuration(220).setInterpolator(interpPop).start()
-        binding.playerView.hideController()
-        showTopBar(true)
+        panel = Panel.MORE
+        cancelHideControls()
     }
 
     private fun resizeLabel(mode: Int): String = when (mode) {
@@ -2091,17 +1736,14 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun cycleResize() {
-        val pv = binding.playerView
-        val next = when (pv.resizeMode) {
+        val next = when (resizeModeState) {
             AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
-        pv.resizeMode = next
-        applyAdaptiveLayout()
-        val label = resizeLabel(next)
-        binding.tvResizeValue.text = label
-        showIndicator(getString(R.string.resize_now, label))
+        resizeModeState = next
+        playerViewRef?.resizeMode = next
+        showIndicator(getString(R.string.resize_now, resizeLabel(next)))
     }
 
     private fun showSleepDialog() {
@@ -2129,13 +1771,13 @@ class PlayerActivity : AppCompatActivity() {
         sleepOnEnd = false
         when (which) {
             0 -> {
-                binding.tvSleepValue.text = getString(R.string.sleep_off)
+                sleepValueText = getString(R.string.sleep_off)
                 showIndicator(getString(R.string.sleep_disabled))
                 return
             }
             6 -> {
                 sleepOnEnd = true
-                binding.tvSleepValue.text = getString(R.string.sleep_end_current)
+                sleepValueText = getString(R.string.sleep_end_current)
                 showIndicator(getString(R.string.sleep_end_hint))
                 return
             }
@@ -2143,13 +1785,13 @@ class PlayerActivity : AppCompatActivity() {
         val minutes = PlayerLogic.sleepMinutes(which) ?: return
         val r = Runnable {
             player?.pause()
-            binding.tvSleepValue.text = getString(R.string.sleep_off)
+            sleepValueText = getString(R.string.sleep_off)
             sleepRunnable = null
             showIndicator(getString(R.string.sleep_done))
         }
         sleepRunnable = r
         seekHandler.postDelayed(r, minutes * 60_000L)
-        binding.tvSleepValue.text = getString(R.string.sleep_minutes, minutes)
+        sleepValueText = getString(R.string.sleep_minutes, minutes)
         showIndicator(getString(R.string.sleep_set, minutes))
     }
 
@@ -2231,9 +1873,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun refreshTrackValues() {
         val p = player
-        binding.tvAudioValue.text =
+        audioValueText =
             if (p == null) getString(R.string.track_auto) else currentAudioLabel(p)
-        binding.tvSubtitleValue.text =
+        subtitleValueText =
             if (p == null) getString(R.string.subtitle_off) else currentSubtitleLabel(p)
     }
 
@@ -2270,6 +1912,1275 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun mimeOf(uri: String): String = TextFormat.mimeOfUri(uri, "video/mp4")
 
+    // ------------------------------------------------------------ Compose UI
+    // 纯黑 + 铜色，纯图标复用 ic_*.xml；尺寸/颜色对齐旧 activity_player.xml
+    // 与 bg_player_* / bg_scrim_* drawable（阶段4 收尾时已删，数值内联在此）。
+
+    @Composable
+    private fun PlayerScreen() {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            // player / resizeMode 是 snapshot state：读在这里，变化时 update
+            // lambda 捕获值随之变化，AndroidView 才会重跑 update 解绑/重绑。
+            val currentPlayer = player
+            val currentResizeMode = resizeModeState
+            AndroidView(
+                factory = { context ->
+                    PlayerView(context).also { view ->
+                        playerViewRef = view
+                        // 控制层全 Compose：关掉 PlayerView 自带控制器
+                        // （旧版只借它驱动顶栏/进度浮层显隐，按钮从未真正可用，
+                        // 触摸被 PlayerGestures 接管）。缓冲转圈与字幕层是
+                        // PlayerView 的独立子 View，不受 useController 影响。
+                        view.useController = false
+                        view.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                        view.resizeMode = currentResizeMode
+                        hideLegacyViews(view)
+                        gestures = PlayerGestures(this@PlayerActivity, view).also {
+                            it.isLocked = screenLocked
+                            it.attach()
+                        }
+                    }
+                },
+                update = { view ->
+                    if (view.player !== currentPlayer) view.player = currentPlayer
+                    if (view.resizeMode != currentResizeMode) {
+                        view.resizeMode = currentResizeMode
+                    }
+                },
+                onRelease = { view ->
+                    view.player = null
+                    if (playerViewRef === view) playerViewRef = null
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            // 下方控制区 + 顶/底渐变遮罩（bg_scrim_top / bg_scrim_bottom）。
+            // PiP 时整层 overlay 隐藏，只留 PlayerView 画面（不移除它）。
+            AnimatedVisibility(
+                visible = controlsShown && !inPip,
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(200)),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color(0xB3000000), Color.Transparent)
+                                )
+                            )
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(230.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color(0xCC000000))
+                                )
+                            )
+                    )
+                    Controls(modifier = Modifier.align(Alignment.BottomCenter))
+                }
+            }
+            // 面板遮罩，点空白关闭（旧 panelsScrim 在 seekOverlay 之上、
+            // topGroup 之下：顶栏按钮开面板时仍可点，故顶栏单独一层放它上面）
+            AnimatedVisibility(
+                visible = panel != Panel.NONE && !inPip,
+                enter = fadeIn(tween(160)),
+                exit = fadeOut(tween(160)),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x66000000))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { closePanels() }
+                )
+            }
+            AnimatedVisibility(
+                visible = controlsShown && !inPip,
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(200)),
+                modifier = Modifier.align(Alignment.TopCenter),
+            ) {
+                TopBar()
+            }
+            AnimatedVisibility(
+                visible = panel == Panel.PLAYLIST && !inPip,
+                enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 12 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
+                    .width(300.dp)
+                    .fillMaxHeight(),
+            ) {
+                PlaylistPanel(modifier = Modifier.fillMaxSize())
+            }
+            AnimatedVisibility(
+                visible = panel == Panel.CAST && !inPip,
+                enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 12 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
+                    .width(300.dp)
+                    .fillMaxHeight(),
+            ) {
+                CastPanel(modifier = Modifier.fillMaxSize())
+            }
+            AnimatedVisibility(
+                visible = panel == Panel.MORE && !inPip,
+                enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 12 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
+                    .width(300.dp),
+            ) {
+                MorePanel()
+            }
+            AnimatedVisibility(
+                visible = panel == Panel.STATS && !inPip,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { -it / 16 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp),
+            ) {
+                StatsPanel()
+            }
+            AnimatedVisibility(
+                visible = panel == Panel.SPEED && !inPip,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 7 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 16.dp),
+            ) {
+                SpeedPanel()
+            }
+            if (errorText != null && !inPip) {
+                ErrorOverlay(modifier = Modifier.align(Alignment.Center))
+            }
+            if (errorText == null && !inPip) {
+                indicatorText?.let { text ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset(y = (-28).dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xF20D0D0D))
+                            .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = text,
+                            color = PulseColors.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            if (screenLocked && !inPip) {
+                LockOverlay()
+            }
+        }
+    }
+
+    @Composable
+    private fun TopBar() {
+        val shadow = TextStyle(
+            shadow = Shadow(Color(0x99000000), Offset(0f, 1f), 6f)
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                // 刘海屏上把顶栏往下让一点，别压在摄像头下面（旧 applyCutoutPadding）
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .padding(start = 10.dp, top = 10.dp, end = 12.dp)
+        ) {
+            PlayerIconButton(
+                iconRes = R.drawable.ic_back,
+                cd = stringResource(R.string.cd_back),
+                size = 40.dp,
+                iconSize = 22.dp,
+            ) { finish() }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 10.dp)
+            ) {
+                Text(
+                    text = currentTitle,
+                    color = PulseColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = shadow,
+                )
+                Text(
+                    text = currentKicker,
+                    color = Color(0xB3FFFFFF),
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = shadow,
+                    modifier = Modifier.padding(top = 1.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            PlayerIconButton(
+                iconRes = R.drawable.ic_cast,
+                cd = stringResource(R.string.cd_cast),
+                size = 40.dp,
+                iconSize = 22.dp,
+            ) { openCastPanel() }
+            Spacer(modifier = Modifier.width(4.dp))
+            PlayerIconButton(
+                iconRes = R.drawable.ic_more,
+                cd = stringResource(R.string.cd_more),
+                size = 40.dp,
+                iconSize = 20.dp,
+            ) { openMorePanel() }
+        }
+    }
+
+    @Composable
+    private fun Controls(modifier: Modifier = Modifier) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 12.dp, bottom = 14.dp)
+        ) {
+            SeekRow()
+            // 播放控制：列表 / 上首 / 播放暂停 / 下首 / 倍速
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 10.dp)
+            ) {
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_playlist,
+                    cd = stringResource(R.string.cd_playlist),
+                    size = 44.dp,
+                    iconSize = 24.dp,
+                ) { togglePlaylistPanel() }
+                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_prev,
+                    cd = stringResource(R.string.cd_prev),
+                    size = 48.dp,
+                    iconSize = 26.dp,
+                    alpha = if (playlistIndex > 0) 1f else 0.35f,
+                ) { stepPlaylist(-1) }
+                Spacer(modifier = Modifier.width(14.dp))
+                PlayPauseButton()
+                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_next,
+                    cd = stringResource(R.string.cd_next),
+                    size = 48.dp,
+                    iconSize = 26.dp,
+                    alpha = if (playlistIndex < playlistUris.lastIndex) 1f else 0.35f,
+                ) { stepPlaylist(1) }
+                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_speed,
+                    // 倍速纯图标：非 1.0 时亮铜，数值在倍速面板/指示器看
+                    cd = formatSpeed(currentSpeed),
+                    size = 44.dp,
+                    iconSize = 24.dp,
+                    tint = if (abs(currentSpeed - 1.0f) < 0.001f) {
+                        PulseColors.TextPrimary
+                    } else {
+                        PulseColors.Accent
+                    },
+                ) { toggleSpeedPanel() }
+            }
+            // 图标快捷行：字幕 / 循环 / 锁定 / 小窗 / 全屏(长按旋转) /
+            // 比例 / 睡眠 / 音轨 / AB / 信息，可横滑
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .padding(top = 10.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x14FFFFFF))
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_subtitle,
+                    cd = stringResource(R.string.subtitle_pick),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                ) { pickSubtitle() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = when (repeatModeState) {
+                        2 -> R.drawable.ic_repeat_one
+                        3 -> R.drawable.ic_shuffle
+                        else -> R.drawable.ic_repeat
+                    },
+                    cd = stringResource(R.string.setting_repeat),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                    tint = if (repeatModeState != 0) {
+                        PulseColors.Accent
+                    } else {
+                        PulseColors.TextPrimary
+                    },
+                    alpha = if (repeatModeState != 0) 1f else 0.75f,
+                ) { cycleRepeat() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_unlock,
+                    cd = stringResource(R.string.lock_screen),
+                    size = 38.dp,
+                    iconSize = 18.dp,
+                ) { setLocked(true) }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_pip,
+                    cd = stringResource(R.string.pip_enter),
+                    size = 38.dp,
+                    iconSize = 18.dp,
+                ) { enterPip() }
+                Spacer(modifier = Modifier.width(6.dp))
+                // 全屏键：点按切换沉浸式全屏（竖屏也生效）；长按旋转横竖屏
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_fullscreen,
+                    cd = stringResource(R.string.cd_fullscreen),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                    onLongClick = {
+                        val toLandscape = !isLandscape()
+                        toggleOrientation()
+                        showIndicator(if (toLandscape) "已转到横屏" else "已转到竖屏")
+                    },
+                ) { toggleFullscreen() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_resize,
+                    cd = stringResource(R.string.row_resize),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                ) { cycleResize() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_sleep,
+                    cd = stringResource(R.string.row_sleep),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                ) { showSleepDialog() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_audio_track,
+                    cd = stringResource(R.string.row_audio),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                ) { showAudioTrackDialog() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_ab,
+                    cd = stringResource(R.string.ab_loop),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                    tint = if (abLoop) PulseColors.Accent else PulseColors.TextPrimary,
+                ) { toggleAbQuick() }
+                Spacer(modifier = Modifier.width(6.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_stats,
+                    cd = stringResource(R.string.video_info),
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                ) { toggleStatsPanel() }
+            }
+        }
+    }
+
+    /** 只读 progress.playing，250ms tick 变化时不牵动整行控制按钮。 */
+    @Composable
+    private fun PlayPauseButton() {
+        PlayerIconButton(
+            iconRes = if (progress.playing) R.drawable.ic_pause else R.drawable.ic_play,
+            cd = stringResource(R.string.cd_play_pause),
+            size = 60.dp,
+            iconSize = 30.dp,
+        ) { togglePlayPause() }
+    }
+
+    /**
+     * 进度行：唯一读 progress.positionMs/durationMs/bufferedMs 的地方，
+     * 250ms tick 只重组这一行。拖动时用 dragFraction 显示目标位置，
+     * 松手才 performSeek（与旧 SeekBar onStopTrackingTouch 一致）；
+     * 自定义 track 画缓冲段（旧 seek_track 的 secondaryProgress）。
+     */
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun SeekRow() {
+        val duration = progress.durationMs
+        val drag = progress.dragFraction
+        val fraction = drag
+            ?: if (duration > 0) {
+                (progress.positionMs.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+        val bufferedFraction = if (duration > 0) {
+            (progress.bufferedMs.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
+        // 按住进度条期间不自动隐藏控制层（旧 onStartTrackingTouch 的等价物）
+        LaunchedEffect(pressed) {
+            if (pressed) cancelHideControls() else scheduleHideControls()
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+        ) {
+            Text(
+                text = if (drag != null && duration > 0) {
+                    formatTime((drag * duration).toLong())
+                } else {
+                    formatTime(progress.positionMs)
+                },
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.widthIn(min = 44.dp),
+            )
+            Slider(
+                value = fraction,
+                onValueChange = { value ->
+                    seekDragging = true
+                    cancelHideControls()
+                    progress.dragFraction = value
+                    val dur = absoluteDuration()
+                    if (dur > 0) {
+                        showIndicator(
+                            "${formatTime((value * dur).toLong())} / ${formatTime(dur)}"
+                        )
+                    }
+                },
+                onValueChangeFinished = {
+                    seekDragging = false
+                    val target = progress.dragFraction
+                    progress.dragFraction = null
+                    val dur = absoluteDuration()
+                    if (dur > 0 && target != null) {
+                        performSeek((target * dur).toLong())
+                    }
+                    scheduleHideControls()
+                },
+                enabled = duration > 0,
+                interactionSource = interaction,
+                colors = SliderDefaults.colors(
+                    thumbColor = PulseColors.TextPrimary,
+                    activeTrackColor = PulseColors.Accent,
+                    inactiveTrackColor = Color(0x59FFFFFF),
+                    disabledThumbColor = PulseColors.TextPrimary,
+                    disabledActiveTrackColor = PulseColors.Accent,
+                    disabledInactiveTrackColor = Color(0x59FFFFFF),
+                ),
+                thumb = {
+                    Box(
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFF5F2EB))
+                    )
+                },
+                track = { sliderState ->
+                    val range = sliderState.valueRange
+                    val active = if (range.endInclusive > range.start) {
+                        ((sliderState.value - range.start) /
+                            (range.endInclusive - range.start)).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color(0x59FFFFFF))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(bufferedFraction)
+                                .fillMaxHeight()
+                                .background(Color(0x99FFFFFF))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(active)
+                                .fillMaxHeight()
+                                .background(PulseColors.Accent)
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 6.dp),
+            )
+            Text(
+                text = when {
+                    duration > 0 -> formatTime(duration)
+                    remuxMode -> stringResource(R.string.seek_building)
+                    else -> "--:--"
+                },
+                color = Color(0xCCFFFFFF),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(min = 44.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            PlayerIconButton(
+                iconRes = R.drawable.ic_replay10,
+                cd = stringResource(R.string.cd_seek_back),
+                size = 34.dp,
+                iconSize = 20.dp,
+            ) { performSeek(absolutePosition() - 10_000L) }
+            Spacer(modifier = Modifier.width(4.dp))
+            PlayerIconButton(
+                iconRes = R.drawable.ic_forward10,
+                cd = stringResource(R.string.cd_seek_forward),
+                size = 34.dp,
+                iconSize = 20.dp,
+            ) { performSeek(absolutePosition() + 10_000L) }
+        }
+    }
+
+    @Composable
+    private fun PlaylistPanel(modifier: Modifier = Modifier) {
+        PanelBox(
+            modifier = modifier,
+            padding = PaddingValues(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 14.dp),
+        ) {
+            PanelHandle()
+            PanelHeader(title = stringResource(R.string.playlist_title))
+            Text(
+                text = stringResource(
+                    R.string.playlist_count, playlistUris.size, playlistIndex + 1
+                ),
+                color = Color(0xB3FFFFFF),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+            val listState = rememberLazyListState()
+            // 打开时滚到当前项（旧 playlistScroll.smoothScrollTo(selected.top)）
+            LaunchedEffect(Unit) {
+                if (playlistIndex > 0) listState.scrollToItem(playlistIndex)
+            }
+            LazyColumn(
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(top = 10.dp)
+            ) {
+                itemsIndexed(playlistUris) { index, uri ->
+                    val selected = index == playlistIndex
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                if (selected) Color(0x1AC8803C) else Color.Transparent
+                            )
+                            .clickable { playAt(index) }
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = "%02d".format(index + 1),
+                            color = if (selected) PulseColors.Accent else Color(0x66FFFFFF),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.width(26.dp),
+                        )
+                        Text(
+                            text = playlistTitles.getOrElse(index) { "未命名" }
+                                .ifBlank { "未命名" },
+                            color = if (selected) Color.White else Color(0xD9FFFFFF),
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (selected) {
+                                stringResource(R.string.playlist_now)
+                            } else {
+                                playlistProgress[uri]
+                                    ?.takeIf { it > 0.01f }
+                                    ?.let { "${(it * 100).toInt()}%" }
+                                    .orEmpty()
+                            },
+                            color = if (selected) PulseColors.Accent else Color(0x66FFFFFF),
+                            fontSize = 10.sp,
+                        )
+                    }
+                }
+            }
+            if (playlistUris.size <= 1) {
+                Text(
+                    text = stringResource(R.string.playlist_hint_single),
+                    color = Color(0x80FFFFFF),
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+            PillButton(
+                text = stringResource(
+                    when (repeatModeState) {
+                        1 -> R.string.repeat_all
+                        2 -> R.string.repeat_one
+                        3 -> R.string.repeat_shuffle
+                        else -> R.string.repeat_off
+                    }
+                ),
+                textColor = if (repeatModeState != 0) PulseColors.Accent else Color.White,
+                height = 34.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+            ) { cycleRepeat() }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            ) {
+                PillButton(
+                    text = stringResource(R.string.prev_video),
+                    textColor = Color.White,
+                    height = 36.dp,
+                    alpha = if (playlistIndex > 0) 1f else 0.4f,
+                    modifier = Modifier.weight(1f),
+                ) { stepPlaylist(-1) }
+                Spacer(modifier = Modifier.width(8.dp))
+                PillButton(
+                    text = stringResource(R.string.next_video),
+                    textColor = Color.White,
+                    height = 36.dp,
+                    alpha = if (playlistIndex < playlistUris.lastIndex) 1f else 0.4f,
+                    modifier = Modifier.weight(1f),
+                ) { stepPlaylist(1) }
+            }
+        }
+    }
+
+    @Composable
+    private fun CastPanel(modifier: Modifier = Modifier) {
+        PanelBox(
+            modifier = modifier,
+            padding = PaddingValues(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 14.dp),
+        ) {
+            PanelHandle()
+            PanelHeader(title = stringResource(R.string.cast_title))
+            Text(
+                text = castStatusText,
+                color = Color(0xB3FFFFFF),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            PillButton(
+                text = stringResource(R.string.cast_search),
+                textColor = Color.White,
+                height = 36.dp,
+                enabled = castSearchEnabled,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+            ) { searchRenderers() }
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(top = 10.dp)
+            ) {
+                items(castDevices) { renderer ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { startCast(renderer) }
+                            .padding(horizontal = 10.dp, vertical = 12.dp)
+                    ) {
+                        Text(
+                            text = renderer.name.ifBlank { renderer.ip },
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = renderer.ip,
+                            color = Color(0x66FFFFFF),
+                            fontSize = 10.sp,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = stringResource(R.string.cast_hint),
+                color = Color(0x80FFFFFF),
+                fontSize = 10.sp,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+            if (castStopVisible) {
+                PillButton(
+                    text = stringResource(R.string.cast_stop),
+                    textColor = Color(0xFFFF9E9E),
+                    height = 36.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                ) { stopCast() }
+            }
+            PillButton(
+                text = stringResource(R.string.cast_diag),
+                textColor = Color.White,
+                height = 36.dp,
+                enabled = castDiagEnabled,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+            ) { runCastDiag() }
+        }
+    }
+
+    @Composable
+    private fun MorePanel() {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp - 76).dp
+        PanelBox(
+            modifier = Modifier.heightIn(max = maxHeight),
+            padding = PaddingValues(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 12.dp),
+        ) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                PanelHandle()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    CloseButton()
+                }
+                // 图标网格：信息 / 音频输出 / AB / 转码模式
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MoreCell(
+                        iconRes = R.drawable.ic_stats,
+                        cd = stringResource(R.string.video_info),
+                        valueText = null,
+                        modifier = Modifier.weight(1f),
+                    ) { toggleStatsPanel() }
+                    MoreCell(
+                        iconRes = when (audioOutput?.kind) {
+                            OutputKind.BLUETOOTH -> R.drawable.ic_audio_bluetooth
+                            OutputKind.WIRED, OutputKind.USB -> R.drawable.ic_audio_headset
+                            else -> R.drawable.ic_audio_speaker
+                        },
+                        cd = audioOutput?.label ?: stringResource(R.string.cd_audio),
+                        valueText = null,
+                        tint = if (audioOutput?.isBluetooth == true) {
+                            Color(0xFFF5F2EB)
+                        } else {
+                            Color.White
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val info = AudioRoute.read(this@PlayerActivity)
+                        applyAudioOutput(info)
+                        Toast.makeText(
+                            this@PlayerActivity,
+                            getString(R.string.audio_output_toast, info.label),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    MoreCell(
+                        iconRes = R.drawable.ic_ab,
+                        cd = stringResource(R.string.ab_loop),
+                        valueText = null,
+                        tint = if (abLoop) PulseColors.Accent else PulseColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    ) { toggleAbQuick() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_bolt,
+                        // 图标格：亮铜 = 转码模式，白 = 原生；非 FLV 淡显
+                        cd = stringResource(
+                            if (remuxMode) R.string.seek_mode_remux else R.string.seek_mode_native
+                        ),
+                        valueText = null,
+                        tint = if (remuxMode) PulseColors.Accent else Color.White,
+                        alpha = if (isFlvFile) 1f else 0.45f,
+                        modifier = Modifier.weight(1f),
+                    ) { toggleRemuxMode() }
+                }
+                // 比例 / 睡眠 / 音轨 / 字幕轨
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    MoreCell(
+                        iconRes = R.drawable.ic_resize,
+                        cd = stringResource(R.string.row_resize),
+                        valueText = resizeLabel(resizeModeState),
+                        modifier = Modifier.weight(1f),
+                    ) { cycleResize() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_sleep,
+                        cd = stringResource(R.string.row_sleep),
+                        valueText = sleepValueText,
+                        modifier = Modifier.weight(1f),
+                    ) { showSleepDialog() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_audio_track,
+                        cd = stringResource(R.string.row_audio),
+                        valueText = audioValueText,
+                        modifier = Modifier.weight(1f),
+                    ) { showAudioTrackDialog() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_subtitle,
+                        cd = stringResource(R.string.row_subtitle),
+                        valueText = subtitleValueText,
+                        modifier = Modifier.weight(1f),
+                    ) { showSubtitleTrackDialog() }
+                }
+                // AB 循环设点
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                ) {
+                    PillButton(
+                        text = stringResource(R.string.ab_set_a),
+                        textColor = Color.White,
+                        height = 36.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { setAbPoint(true) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    PillButton(
+                        text = stringResource(R.string.ab_set_b),
+                        textColor = Color.White,
+                        height = 36.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { setAbPoint(false) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    PillButton(
+                        text = stringResource(R.string.ab_loop),
+                        textColor = if (abLoop) {
+                            PulseColors.Accent
+                        } else {
+                            PulseColors.TextPrimary
+                        },
+                        height = 36.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { toggleAbLoop() }
+                }
+                Text(
+                    text = abStatusText,
+                    color = Color(0xB3FFFFFF),
+                    fontSize = 10.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun StatsPanel() {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp - 76).dp
+        PanelBox(
+            modifier = Modifier
+                .widthIn(min = 252.dp, max = 340.dp)
+                .heightIn(max = maxHeight),
+            padding = PaddingValues(start = 16.dp, top = 14.dp, end = 12.dp, bottom = 14.dp),
+        ) {
+            PanelHeader(title = stringResource(R.string.video_info))
+            Column(
+                modifier = Modifier
+                    .padding(top = 8.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                statsRows.forEach { (label, value) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            color = Color(0x8CFFFFFF),
+                            fontSize = 11.sp,
+                            modifier = Modifier.width(64.dp),
+                        )
+                        Text(
+                            text = value,
+                            color = Color(0xF2FFFFFF),
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun SpeedPanel() {
+        PanelBox(
+            padding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = stringResource(R.string.speed_panel_title),
+                    color = PulseColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "当前 ${formatSpeed(currentSpeed)}",
+                    color = PulseColors.Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp),
+                )
+                CloseButton()
+            }
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(top = 12.dp)
+            ) {
+                speedOptions.toList().chunked(SPEED_COLUMNS).forEach { rowValues ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        rowValues.forEach { value ->
+                            val selected = abs(value - currentSpeed) < 0.001f
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (selected) {
+                                            PulseColors.Accent
+                                        } else {
+                                            Color(0x14FFFFFF)
+                                        }
+                                    )
+                                    .clickable { applySpeed(value) }
+                            ) {
+                                Text(
+                                    text = formatSpeed(value),
+                                    color = if (selected) Color.Black else Color(0xD9FFFFFF),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        // 最后一排不够 5 个，用空白占位，保证每格等宽
+                        repeat(SPEED_COLUMNS - rowValues.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+            Text(
+                text = stringResource(R.string.speed_panel_hint),
+                color = Color(0x80FFFFFF),
+                fontSize = 10.sp,
+                modifier = Modifier.padding(top = 10.dp),
+            )
+        }
+    }
+
+    /** 播放失败（非软解兜底路径）：给重试入口，不再只闪一下指示器。 */
+    @Composable
+    private fun ErrorOverlay(modifier: Modifier = Modifier) {
+        PanelBox(
+            modifier = modifier.width(280.dp),
+            padding = PaddingValues(16.dp),
+        ) {
+            Text(
+                text = errorText.orEmpty(),
+                color = PulseColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 14.dp)
+            ) {
+                PillButton(
+                    text = "重试",
+                    textColor = PulseColors.Accent,
+                    height = 36.dp,
+                    modifier = Modifier.weight(1f),
+                ) { retryPlayback() }
+                Spacer(modifier = Modifier.width(8.dp))
+                PillButton(
+                    text = stringResource(R.string.close),
+                    textColor = Color.White,
+                    height = 36.dp,
+                    modifier = Modifier.weight(1f),
+                ) { errorText = null }
+            }
+        }
+    }
+
+    @Composable
+    private fun LockOverlay() {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0x33000000))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { /* 锁定中吞掉画面点按 */ }
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 18.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x59000000))
+                    .clickable { setLocked(false) }
+                    .padding(16.dp)
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_lock),
+                    contentDescription = stringResource(R.string.unlock_hint),
+                    colorFilter = ColorFilter.tint(PulseColors.TextPrimary),
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        }
+    }
+
+    /** 面板容器（bg_player_panel 等价物：#F20D0D0D 底 + 12dp 圆角 + 细描边）。 */
+    @Composable
+    private fun PanelBox(
+        modifier: Modifier = Modifier,
+        padding: PaddingValues,
+        content: @Composable ColumnScope.() -> Unit,
+    ) {
+        Column(
+            modifier = modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xF20D0D0D))
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
+                .padding(padding),
+            content = content,
+        )
+    }
+
+    @Composable
+    private fun PanelHandle() {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(36.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x66FFFFFF))
+            )
+        }
+    }
+
+    @Composable
+    private fun PanelHeader(title: String) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = title,
+                color = PulseColors.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            CloseButton()
+        }
+    }
+
+    @Composable
+    private fun CloseButton() {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable { closePanels() }
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_close),
+                contentDescription = stringResource(R.string.close),
+                colorFilter = ColorFilter.tint(Color(0xB3FFFFFF)),
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+
+    @Composable
+    private fun MoreCell(
+        iconRes: Int,
+        cd: String,
+        valueText: String?,
+        modifier: Modifier = Modifier,
+        tint: Color = PulseColors.TextPrimary,
+        alpha: Float = 1f,
+        onClick: () -> Unit,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = modifier
+                .padding(horizontal = 4.dp)
+                .height(56.dp)
+                .alpha(alpha)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onClick() }
+                .semantics { contentDescription = cd }
+        ) {
+            Image(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(tint),
+                modifier = Modifier.size(22.dp),
+            )
+            if (valueText != null) {
+                Text(
+                    text = valueText,
+                    color = PulseColors.Accent,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+    }
+
+    /** 胶囊按钮（bg_player_pill 等价物）。 */
+    @Composable
+    private fun PillButton(
+        text: String,
+        textColor: Color,
+        height: Dp,
+        modifier: Modifier = Modifier,
+        enabled: Boolean = true,
+        alpha: Float = 1f,
+        onClick: () -> Unit,
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = modifier
+                .height(height)
+                .alpha(if (enabled) alpha else 0.5f)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0x26C8803C))
+                .border(1.dp, Color(0x66C8803C), RoundedCornerShape(999.dp))
+                .clickable(enabled = enabled) { onClick() }
+        ) {
+            Text(
+                text = text,
+                color = textColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
+    }
+
+    /** 圆形半透明黑底纯图标按钮（bg_player_btn 等价物）。 */
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun PlayerIconButton(
+        iconRes: Int,
+        cd: String,
+        size: Dp,
+        iconSize: Dp,
+        tint: Color = PulseColors.TextPrimary,
+        alpha: Float = 1f,
+        onLongClick: (() -> Unit)? = null,
+        onClick: () -> Unit,
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(size)
+                .alpha(alpha)
+                .clip(CircleShape)
+                .background(Color(0x59000000))
+                .then(
+                    if (onLongClick != null) {
+                        Modifier.combinedClickable(
+                            onClick = onClick,
+                            onLongClick = onLongClick,
+                        )
+                    } else {
+                        Modifier.clickable { onClick() }
+                    }
+                )
+        ) {
+            Image(
+                painter = painterResource(iconRes),
+                contentDescription = cd,
+                colorFilter = ColorFilter.tint(tint),
+                modifier = Modifier.size(iconSize),
+            )
+        }
+    }
+
     companion object {
         const val EXTRA_URI = "extra_uri"
         const val EXTRA_TITLE = "extra_title"
@@ -2286,8 +3197,6 @@ class PlayerActivity : AppCompatActivity() {
             "exo_progress", "exo_time", "exo_position", "exo_duration", "exo_rew", "exo_ffwd"
         )
         private const val SEEK_DRAG_FACTOR = 300f
-        /** 自建进度条固定用千分比刻度，不随 duration 变化 */
-        private const val SEEK_SCALE = 1000
         private const val DEFAULT_SPEED = 1.0f
         private const val PROGRESS_SAVE_INTERVAL = 5_000L
         private const val SPEED_COLUMNS = 5

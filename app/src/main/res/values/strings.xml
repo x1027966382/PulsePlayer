@@ -12,7 +12,6 @@
     <string name="empty_servers">还没有添加服务器\n点右上角 + 添加 SMB 或 WebDAV</string>
     <string name="empty_folder">这个文件夹是空的</string>
     <string name="permission_denied">需要「视频和照片」权限\n才能扫描本机视频</string>
-    <string name="rotate">旋转</string>
     <string name="hint_name">名称（可选）</string>
     <string name="hint_host">地址，如 192.168.1.10 或 nas.local</string>
     <string name="hint_port">端口</string>
@@ -54,7 +53,6 @@
     <string name="seek_failed_keep">定位失败，保持原位</string>
     <string name="cd_seek_back">后退 10 秒</string>
     <string name="cd_seek_forward">前进 10 秒</string>
-    <string name="cd_seek_mode">切换播放模式</string>
     <string name="stats_play_mode">播放模式</string>
     <string name="stats_timeline">时间轴</string>
     <string name="toast_not_flv">当前视频不是 FLV，无需转码兼容</string>
@@ -80,18 +78,14 @@
 
     <!-- 首页 -->
     <string name="search_hint">搜索视频或文件夹</string>
-    <string name="cd_search">搜索</string>
     <string name="cd_sort">排序</string>
     <string name="cd_view">切换视图</string>
     <string name="recent_played">最近播放</string>
-    <string name="resume_play">继续播放</string>
     <string name="sort_name">按名称</string>
     <string name="sort_time">按时间</string>
     <string name="sort_size">按大小</string>
-    <string name="sort_ascending">升序</string>
     <string name="sort_descending">降序</string>
     <string name="sort_apply">确定</string>
-    <string name="continue_watching">继续播放</string>
     <string name="continue_hint">上回看到 %1$s</string>
     <string name="setting_default_resize">默认画面比例</string>
     <string name="setting_volume_boost">音量增强（+6dB）</string>
@@ -115,7 +109,6 @@
     <string name="audio_other">外接设备</string>
     <string name="audio_other_short">外接</string>
     <string name="audio_output_toast">音频输出：%1$s</string>
-    <string name="cd_rotate">旋转屏幕</string>
     <string name="cd_fullscreen">全屏</string>
     <string name="cd_audio">查看音频输出</string>
     <string name="cd_prev">上一个视频</string>
@@ -144,12 +137,6 @@
     <string name="repeat_all">列表循环</string>
     <string name="repeat_one">单曲循环</string>
     <string name="repeat_shuffle">随机播放</string>
-    <string name="repeat_now">列表循环：%1$s</string>
-    <!-- 快捷栏用的短标签 -->
-    <string name="repeat_short_off">顺序</string>
-    <string name="repeat_short_all">循环</string>
-    <string name="repeat_short_one">单曲</string>
-    <string name="repeat_short_shuffle">随机</string>
 
     <!-- A-B 循环 -->
     <string name="ab_set_a">设 A 点</string>
@@ -161,7 +148,6 @@
     <string name="ab_off">AB 循环已关</string>
     <string name="ab_a_set">A 点 %1$s</string>
     <string name="ab_b_set">B 点 %1$s</string>
-    <string name="ab_short">AB</string>
     <string name="ab_quick_hint">先拖动进度条，再点进度条上的「设 A 点 / 设 B 点」</string>
 
     <!-- 投屏 -->
@@ -177,7 +163,6 @@
     <string name="cast_disconnected">已断开投屏</string>
     <string name="cast_failed">投屏失败：%1$s</string>
     <string name="cast_hint">把当前视频推到电视/盒子播放（需同一 Wi-Fi，手机做中转）</string>
-    <string name="cast_local_only">本机/网络视频均可投屏；远程文件会经手机中转</string>
     <string name="cast_diag">投屏自检</string>
     <string name="cast_diag_title">投屏自检</string>
     <string name="cast_diag_running">正在检测网络与设备…</string>
@@ -186,7 +171,6 @@
     <string name="cd_more">更多设置</string>
     <string name="cd_play_pause">播放 / 暂停</string>
     <string name="cd_speed">播放倍速</string>
-    <string name="more_title">更多</string>
     <string name="row_resize">画面比例</string>
     <string name="resize_fit">适应</string>
     <string name="resize_zoom">裁剪</string>
@@ -206,9 +190,6 @@
     <string name="subtitle_off">关闭字幕</string>
     <string name="subtitle_load">加载外挂字幕</string>
     <string name="no_audio_tracks">当前视频没有可选音轨</string>
-    <string name="no_subtitle_tracks">当前视频没有内嵌字幕</string>
-    <string name="headset_unplugged">耳机已断开，已暂停</string>
-    <string name="audio_focus_lost">其他应用正在播放，已暂停</string>
     <string name="notif_channel_name">正在播放</string>
     <string name="notif_channel_desc">在通知栏控制视频播放</string>
 </resources>

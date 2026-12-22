@@ -1,26 +1,86 @@
 package com.pulse.player
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
-import android.view.View
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.GridLayoutManager
-import androidx.recyclerview.widget.LinearLayoutManager
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.EntryListLogic
 import com.pulse.player.data.LocalVideoRepository
@@ -28,132 +88,124 @@ import com.pulse.player.data.MediaEntry
 import com.pulse.player.data.PlaybackStore
 import com.pulse.player.data.RecentItem
 import com.pulse.player.data.ServerConfig
-import com.pulse.player.data.ServerInput
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.ServerType
 import com.pulse.player.data.SettingsStore
 import com.pulse.player.data.UpdateChecker
-import com.pulse.player.databinding.ActivityMainBinding
-import com.pulse.player.databinding.DialogAddServerBinding
 import com.pulse.player.net.SmbClient
 import com.pulse.player.net.WebDavClient
 import com.pulse.player.player.PlayerActivity
-import com.google.android.material.divider.MaterialDividerItemDecoration
-import com.pulse.player.ui.EntryAdapter
+import com.pulse.player.ui.DebugLogDialog
 import com.pulse.player.ui.HeroCollapseLogic
-import com.pulse.player.ui.VideoThumbLoader
-import com.pulse.player.ui.RecentAdapter
-import com.pulse.player.ui.ServerAdapter
 import com.pulse.player.ui.UpdateDialog
+import com.pulse.player.ui.copyTextToClipboard
+import com.pulse.player.ui.home.ContinueBillboard
+import com.pulse.player.ui.home.EntryGridCell
+import com.pulse.player.ui.home.EntryRow
+import com.pulse.player.ui.home.RecentCard
+import com.pulse.player.ui.home.ServerDialog
+import com.pulse.player.ui.home.ServerRow
+import com.pulse.player.ui.theme.PulseColors
+import com.pulse.player.ui.theme.PulseTheme
 import com.pulse.player.util.TextFormat
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.UUID
 
+/**
+ * 首页（Compose 版）：折叠 hero（billboard 继续播放 + 最近播放横排）+
+ * 本地/网络标签 + 搜索/排序/网格 + 编号列表。
+ *
+ * 业务逻辑与旧 View 版逐项对应（浏览栈、搜索防抖、排序持久化、404 路径
+ * 自愈、权限、崩溃提示、静默检查更新），只是状态改 mutableState 驱动重组。
+ *
+ * hero 折叠：自定义 NestedScrollConnection 消费列表滚动量，hero 内容只做
+ * graphicsLayer 位移（滑到标题区下方被裁剪），不逐帧改 hero 自身布局高度；
+ * 外层容器高度随折叠量收起，列表视口在 Compose 里只是重新布局可见项，
+ * 不重绑条目，不重演旧 View 版改高度导致的滑动闪屏。松手半截 snap 到
+ * 全开/全收（旧 AppBarLayout scroll|snap 的等价行为）。
+ */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var binding: ActivityMainBinding
-    private lateinit var entryAdapter: EntryAdapter
-    private lateinit var serverAdapter: ServerAdapter
-    private lateinit var recentAdapter: RecentAdapter
-    private var hairlineDecoration: MaterialDividerItemDecoration? = null
     private lateinit var serverStore: ServerStore
     private lateinit var settings: SettingsStore
     private lateinit var playbackStore: PlaybackStore
 
-    private var currentServer: ServerConfig? = null
+    private var currentServer by mutableStateOf<ServerConfig?>(null)
 
     /** 当前列表的完整数据（未过滤），搜索/排序都基于它 */
     private var sourceEntries: List<MediaEntry> = emptyList()
+    private var displayedEntries by mutableStateOf<List<MediaEntry>>(emptyList())
+    private var showFolderInSubtitle by mutableStateOf(false)
+    private var servers by mutableStateOf<List<ServerConfig>>(emptyList())
+
     private var query: String = ""
-    private var sortMode = SORT_NAME
-    private var sortAscending = false
-    private var gridMode = false
-    private var emptyText: String = ""
+    private var searchText by mutableStateOf("")
+    private var sortMode by mutableIntStateOf(SORT_NAME)
+    private var sortAscending by mutableStateOf(false)
+    private var gridMode by mutableStateOf(false)
+    private var emptyText by mutableStateOf("")
+    private var progressVisible by mutableStateOf(false)
+    private var heroStat by mutableStateOf("正在扫描本机视频…")
     private var themeAtCreate = 0
-    private val searchHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val searchRunnable = Runnable { applyEntries() }
 
-    /** 继续播放的目标（最近一条没看完的记录） */
-    private var continueTarget: RecentItem? = null
-
-    /**
-     * 首页 hero（billboard+最近）折叠：只看列表滚动位置，与速度无关。
-     * 回顶全展开，下滑按位置线性折叠，高度+透明度同步跟手，不跳变。
-     * 旧实现用单次 dy>12 速度阈值：慢滑不触发、快滑才触发，
-     * 慢慢滑回顶部最近播放不出现——已废弃。
-     */
-    private var wantRecent = false
-    private var wantContinue = false
-    private var heroFullHeight = 0
-    private var heroFraction = 1f
-
-    private fun applyHeroVisibility() {
-        binding.recentBlock.visibility = if (wantRecent) View.VISIBLE else View.GONE
-        binding.continueRow.visibility = if (wantContinue) View.VISIBLE else View.GONE
-        // 内容构成变了，全高失效重测；按当前滚动位置重新定比例
-        heroFullHeight = 0
-        binding.heroContainer.post { updateHeroForScroll() }
-    }
-
-    private fun measureHeroFullHeight(): Int {
-        if (!wantRecent && !wantContinue) return 0
-        if (heroFullHeight > 0) return heroFullHeight
-        val container = binding.heroContainer
-        val width = binding.root.width.takeIf { it > 0 }
-            ?: resources.displayMetrics.widthPixels
-        val lp = container.layoutParams
-        val oldHeight = lp.height
-        lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-        container.layoutParams = lp
-        container.measure(
-            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        )
-        heroFullHeight = container.measuredHeight
-        lp.height = oldHeight
-        container.layoutParams = lp
-        return heroFullHeight
-    }
-
-    /** 按列表当前滚动位置定 hero 展开比例（慢滑快滑一致）。 */
-    private fun updateHeroForScroll() {
-        val container = binding.heroContainer
-        if (!wantRecent && !wantContinue) {
-            if (container.visibility != View.GONE) container.visibility = View.GONE
-            return
-        }
-        val full = measureHeroFullHeight()
-        if (full <= 0) return
-        val offset = binding.rvEntries.computeVerticalScrollOffset()
-        val fraction = HeroCollapseLogic.fraction(
-            offset, HeroCollapseLogic.collapseDistance(full)
-        )
-        if (fraction == heroFraction && container.visibility == View.VISIBLE) return
-        heroFraction = fraction
-        container.visibility = View.VISIBLE
-        val lp = container.layoutParams
-        lp.height = HeroCollapseLogic.heightFor(full, fraction)
-        container.layoutParams = lp
-        container.alpha = fraction
-        // 折叠过半后不再接收点击，避免半截 billboard 误触
-        container.isClickable = fraction > 0.5f
-        binding.continueRow.isClickable = fraction > 0.5f
-    }
+    /** 继续播放的目标（最近一条没看完的记录）与最近播放横排 */
+    private var continueTarget by mutableStateOf<RecentItem?>(null)
+    private var recents by mutableStateOf<List<RecentItem>>(emptyList())
+    private var showRecent by mutableStateOf(false)
+    private var showContinue by mutableStateOf(false)
 
     /** 本机全部视频（带 folder），以及当前在看的本地文件夹；null = 文件夹总览 */
     private var localVideos: List<MediaEntry> = emptyList()
-    private var localFolder: String? = null
+    private var localFolder by mutableStateOf<String?>(null)
+    private var localLoaded = false
 
     /** false = 本地视频，true = 网络存储 */
-    private var networkTab = false
+    private var networkTab by mutableStateOf(false)
 
     /** 浏览栈：第一项是服务器根，后面每进一级目录压一项 */
-    private val crumbs = mutableListOf<Crumb>()
+    private val crumbs = mutableStateListOf<Crumb>()
+    private var pathText by mutableStateOf("")
 
     private data class Crumb(val name: String, val target: String)
 
     /** true = 正在显示服务器列表，false = 正在浏览某台服务器的目录 */
-    private var showingServerList = true
+    private var showingServerList by mutableStateOf(true)
+
+    // hero 折叠量（px）：0 = 全展开，heroHeightPx = 全收起
+    private var collapsePx by mutableFloatStateOf(0f)
+    private var heroHeightPx by mutableFloatStateOf(0f)
+    private val heroMaxCollapse: Float
+        get() = if (showRecent || showContinue) heroHeightPx else 0f
+
+    /** 切标签/进出目录时回到顶部并展开 hero，避免旧滚动位置串到新列表 */
+    private var resetScrollCounter by mutableIntStateOf(0)
+
+    private fun resetHomeScroll() {
+        collapsePx = 0f
+        resetScrollCounter++
+    }
+
+    // 弹窗状态
+    private var showSortDialog by mutableStateOf(false)
+    private var showServerDialog by mutableStateOf(false)
+    private var serverDialogExisting by mutableStateOf<ServerConfig?>(null)
+    private var serverMenuTarget by mutableStateOf<ServerConfig?>(null)
+    private var recentMenuTarget by mutableStateOf<RecentItem?>(null)
+    private var deleteTarget by mutableStateOf<ServerConfig?>(null)
+    private var connectError by mutableStateOf<String?>(null)
+    private var pathFixOffer by mutableStateOf<PathFixOffer?>(null)
+    private var testResult by mutableStateOf<TestResult?>(null)
+    private var showDebugLog by mutableStateOf(false)
+    private var crashNotice by mutableStateOf<String?>(null)
+
+    private data class PathFixOffer(
+        val server: ServerConfig,
+        val current: String,
+        val path: String,
+        val count: Int,
+    )
+
+    private data class TestResult(val server: ServerConfig, val message: String)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -163,8 +215,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
 
         serverStore = ServerStore(this)
         settings = SettingsStore(this)
@@ -175,92 +225,35 @@ class MainActivity : AppCompatActivity() {
         sortAscending = settings.sortAscending
         emptyText = getString(R.string.empty_local)
 
-        entryAdapter = EntryAdapter(::onEntryClick)
-        serverAdapter = ServerAdapter(::onServerClick, ::onServerLongClick)
-        recentAdapter = RecentAdapter(::onRecentClick, ::onRecentLongClick)
-
-        binding.rvEntries.apply {
-            layoutManager = LinearLayoutManager(this@MainActivity)
-            adapter = entryAdapter
-            setHasFixedSize(true)
-            // 编号列表发丝线分隔，左右各缩进 20dp 与内容对齐
-            hairlineDecoration =
-                MaterialDividerItemDecoration(this@MainActivity, LinearLayoutManager.VERTICAL).apply {
-                    dividerColor = ContextCompat.getColor(this@MainActivity, R.color.stroke)
-                    dividerThickness = 1
-                    dividerInsetStart = (20 * resources.displayMetrics.density).toInt()
-                    dividerInsetEnd = (20 * resources.displayMetrics.density).toInt()
-                    isLastItemDecorated = false
-                }
-            addItemDecoration(hairlineDecoration!!)
-            // 文件列表不要条目动画：提交/过滤时动画与滚动打架、位置跳变
-            itemAnimator = null
-            addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
-                override fun onScrolled(
-                    rv: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int
-                ) {
-                    // 只看位置不看 dy 速度：慢滑快滑、回顶展开行为一致
-                    updateHeroForScroll()
-                }
-            })
+        setContent {
+            PulseTheme {
+                HomeScreen()
+            }
         }
-        binding.rvRecent.apply {
-            layoutManager = LinearLayoutManager(this@MainActivity, LinearLayoutManager.HORIZONTAL, false)
-            adapter = recentAdapter
-            setHasFixedSize(true)
-            itemAnimator = null
-            isNestedScrollingEnabled = false
-        }
-
-        binding.tabLocal.setOnClickListener { if (networkTab) selectTab(false) }
-        binding.tabNetwork.setOnClickListener { if (!networkTab) selectTab(true) }
-        binding.btnAddServer.setOnClickListener { showServerDialog(null) }
-        binding.btnDebug.setOnClickListener { showDebugLog() }
-        binding.btnUp.setOnClickListener { navigateUp() }
-        binding.tvEmpty.text = getString(R.string.empty_local)
-        binding.continueRow.setOnClickListener {
-            continueTarget?.let { onRecentClick(it) }
-        }
-
-        binding.btnSettings.setOnClickListener {
-            startActivity(Intent(this, SettingsActivity::class.java))
-        }
-
-        // 搜索：输入即过滤当前列表。150ms 防抖：逐字全量过滤+排序大库会卡主线程，
-        // 连打时只在停顿后算一次（成熟列表搜索的常规做法）
-        binding.etSearch.doAfterTextChanged { text ->
-            val q = text?.toString()?.trim().orEmpty()
-            if (q == query) return@doAfterTextChanged
-            query = q
-            searchHandler.removeCallbacks(searchRunnable)
-            searchHandler.postDelayed(searchRunnable, 150L)
-        }
-
-        binding.btnSort.setOnClickListener { showSortDialog() }
-        binding.btnView.setOnClickListener {
-            gridMode = !gridMode
-            settings.gridView = gridMode
-            applyViewMode()
-        }
-        applyViewMode()
 
         if (hasVideoPermission()) {
             loadLocalVideos()
         } else {
             requestPermission()
         }
-        val crashNotice = DebugLog.consumeCrashNotice()
-        if (crashNotice != null) {
-            MaterialAlertDialogBuilder(this)
-                .setTitle("上次异常退出")
-                .setMessage(crashNotice)
-                .setPositiveButton("复制日志") { _, _ -> copyToClipboard(DebugLog.dump()) }
-                .setNegativeButton("知道了", null)
-                .show()
+        val crash = DebugLog.consumeCrashNotice()
+        if (crash != null) {
+            crashNotice = crash
         } else {
             // 崩溃提示优先，两个弹窗不叠；静默检查明天还会再查
             checkUpdateSilently()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 设置里可能改了主题，重建一次让配色即时生效
+        if (themeAtCreate != SettingsStore(this).themeMode) {
+            settings.applyTheme()
+            recreate()
+            return
+        }
+        refreshRecents()
     }
 
     /**
@@ -290,53 +283,828 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
+    // ------------------------------------------------------------ 首页骨架
+
+    @Composable
+    private fun HomeScreen() {
+        val listState = rememberLazyListState()
+        val gridState = rememberLazyGridState()
+
+        // 搜索防抖：150ms 内连打只算一次（旧版 Handler 防抖的等价物）
+        LaunchedEffect(searchText) {
+            delay(150L)
+            val q = searchText.trim()
+            if (q != query) {
+                query = q
+                applyEntries()
+            }
+        }
+        // 切标签/进出目录回顶部（hero 展开在 resetHomeScroll 里同步做）
+        LaunchedEffect(resetScrollCounter) {
+            if (resetScrollCounter > 0) {
+                runCatching { listState.scrollToItem(0) }
+                runCatching { gridState.scrollToItem(0) }
+            }
+        }
+        BackHandler(enabled = currentServer != null || localFolder != null) {
+            when {
+                currentServer != null && !showingServerList && crumbs.size > 1 -> navigateUp()
+                currentServer != null -> showServerList()
+                localFolder != null -> navigateUp()
+            }
+        }
+
+        val nestedScrollConnection = remember {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    // 上滑先折叠 hero，折满后滚动量才交给列表
+                    if (available.y < 0f && collapsePx < heroMaxCollapse) {
+                        val consumed = minOf(-available.y, heroMaxCollapse - collapsePx)
+                        collapsePx += consumed
+                        return Offset(0f, -consumed)
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource
+                ): Offset {
+                    // 下滑时列表已到顶的余量用来展开 hero
+                    if (available.y > 0f && collapsePx > 0f) {
+                        val expand = minOf(available.y, collapsePx)
+                        collapsePx -= expand
+                        return Offset(0f, expand)
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    // 半截停留 snap：按速度方向定去留，慢速松手按过半定
+                    val max = heroMaxCollapse
+                    if (max > 0f && collapsePx > 0f && collapsePx < max) {
+                        val target = when {
+                            available.y < -300f -> max
+                            available.y > 300f -> 0f
+                            collapsePx > max / 2f -> max
+                            else -> 0f
+                        }
+                        animateCollapseTo(target)
+                        return available
+                    }
+                    return Velocity.Zero
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(PulseColors.Bg)
+                .nestedScroll(nestedScrollConnection)
+        ) {
+            Header()
+            Hero()
+            TabBar()
+            if (!(networkTab && showingServerList)) {
+                SearchBar()
+            }
+            if ((!networkTab && localFolder != null) || (currentServer != null && !showingServerList)) {
+                PathBar()
+            }
+            Box(modifier = Modifier.weight(1f)) {
+                when {
+                    networkTab && showingServerList -> ServerList(listState)
+                    gridMode -> EntryGrid(gridState)
+                    else -> EntryList(listState)
+                }
+                EmptyAndProgress()
+            }
+        }
+
+        HomeDialogs()
+    }
+
+    private suspend fun animateCollapseTo(target: Float) {
+        animate(
+            initialValue = collapsePx,
+            targetValue = target,
+            animationSpec = tween(durationMillis = 250),
+        ) { value, _ -> collapsePx = value }
+    }
+
+    @Composable
+    private fun Header() {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 20.dp, top = 18.dp, end = 12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.brand),
+                    color = PulseColors.TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 2.8.sp,
+                )
+                Text(
+                    text = stringResource(R.string.app_name),
+                    color = PulseColors.TextPrimary,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (networkTab && showingServerList) {
+                HeaderIcon(R.drawable.ic_add, R.string.add_server, PulseColors.TextPrimary) {
+                    openServerDialog(null)
+                }
+            }
+            HeaderIcon(R.drawable.ic_debug, R.string.debug_log, PulseColors.TextSecondary) {
+                showDebugLog = true
+            }
+            HeaderIcon(R.drawable.ic_settings, R.string.cd_settings, PulseColors.TextPrimary) {
+                startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+            }
+        }
+        Text(
+            text = heroStat,
+            color = PulseColors.TextSecondary,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(start = 20.dp, top = 4.dp, end = 20.dp),
+        )
+    }
+
+    @Composable
+    private fun HeaderIcon(iconRes: Int, cdRes: Int, tint: androidx.compose.ui.graphics.Color, onClick: () -> Unit) {
+        IconButton(onClick = onClick, modifier = Modifier.size(42.dp)) {
+            Image(
+                painter = painterResource(iconRes),
+                contentDescription = stringResource(cdRes),
+                colorFilter = ColorFilter.tint(tint),
+                modifier = Modifier.size(22.dp),
+            )
+        }
+    }
+
     /**
-     * 只在形态真变时换 LayoutManager/Adapter：重复赋值会重置滚动位置并全量重绑。
+     * 折叠 hero：外层容器高度 = 全高 - 折叠量并裁剪，内容固定全高只做
+     * graphicsLayer 上移（底边锚定，滑到标题区下方），不逐帧重测内容。
      */
-    private fun ensureEntryListMode() {
-        val lm = binding.rvEntries.layoutManager
-        if (gridMode && lm !is GridLayoutManager) {
-            binding.rvEntries.layoutManager = GridLayoutManager(this, 2)
-        } else if (!gridMode && (lm == null || lm is GridLayoutManager)) {
-            binding.rvEntries.layoutManager = LinearLayoutManager(this)
+    @Composable
+    private fun Hero() {
+        if (!showRecent && !showContinue) return
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds()
+                // 可见高度 = 全高 - 折叠量，在 layout 阶段读状态，滚动不重组
+                .layout { measurable, constraints ->
+                    val visible = (heroHeightPx - collapsePx).toInt().coerceAtLeast(0)
+                    val placeable = measurable.measure(
+                        constraints.copy(minHeight = 0, maxHeight = visible)
+                    )
+                    layout(placeable.width, visible) { placeable.place(0, 0) }
+                }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // 内容按无限高测量拿全高，容器只露未折叠部分
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(
+                            constraints.copy(maxHeight = Int.MAX_VALUE)
+                        )
+                        if (heroHeightPx != placeable.height.toFloat()) {
+                            heroHeightPx = placeable.height.toFloat()
+                        }
+                        layout(placeable.width, placeable.height) {
+                            placeable.place(0, 0)
+                        }
+                    }
+                    .graphicsLayer { translationY = -collapsePx }
+            ) {
+                if (showContinue) {
+                    continueTarget?.let { target ->
+                        Spacer(modifier = Modifier.height(18.dp))
+                        ContinueBillboard(
+                            item = target,
+                            label = getString(
+                                R.string.continue_hint,
+                                TextFormat.formatClockPadded(target.position)
+                            ),
+                            onClick = { onRecentClick(target) },
+                        )
+                    }
+                }
+                if (showRecent) {
+                    Text(
+                        text = stringResource(R.string.recent_played),
+                        color = PulseColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 2.sp,
+                        modifier = Modifier.padding(start = 20.dp, top = 18.dp),
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(start = 20.dp, end = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp)
+                            .height(172.dp)
+                    ) {
+                        items(recents, key = { it.uri }) { item ->
+                            RecentCard(
+                                item = item,
+                                onClick = { onRecentClick(item) },
+                                onLongClick = { recentMenuTarget = item },
+                            )
+                        }
+                    }
+                }
+            }
         }
-        if (binding.rvEntries.adapter !== entryAdapter) binding.rvEntries.adapter = entryAdapter
     }
 
-    override fun onDestroy() {
-        searchHandler.removeCallbacks(searchRunnable)
-        super.onDestroy()
+    @Composable
+    private fun TabBar() {
+        Row(modifier = Modifier.padding(start = 20.dp, top = 16.dp, end = 20.dp)) {
+            TabLabel(R.string.tab_local, selected = !networkTab) {
+                if (networkTab) selectTab(false)
+            }
+            Spacer(modifier = Modifier.width(26.dp))
+            TabLabel(R.string.tab_network, selected = networkTab) {
+                if (!networkTab) selectTab(true)
+            }
+        }
     }
 
-    override fun onResume() {
-        super.onResume()
-        // 设置里可能改了主题，重建一次让配色即时生效
-        if (themeAtCreate != SettingsStore(this).themeMode) {
-            settings.applyTheme()
-            recreate()
-            return
+    /** 文字标签 + 铜色下划线（bg_segment_on/off） */
+    @Composable
+    private fun TabLabel(labelRes: Int, selected: Boolean, onClick: () -> Unit) {
+        Box(
+            modifier = Modifier
+                .height(36.dp)
+                .clickable { onClick() }
+                .padding(end = 4.dp)
+        ) {
+            Text(
+                text = stringResource(labelRes),
+                color = if (selected) PulseColors.TextPrimary else PulseColors.TextSecondary,
+                fontSize = 16.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(
+                        if (selected) PulseColors.Accent
+                        else androidx.compose.ui.graphics.Color.Transparent
+                    )
+            )
         }
-        refreshRecents()
+    }
+
+    @Composable
+    private fun SearchBar() {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 20.dp, top = 14.dp, end = 12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
+                    .background(PulseColors.SearchBg, RoundedCornerShape(6.dp))
+                    .border(1.dp, PulseColors.Stroke, RoundedCornerShape(6.dp))
+                    .padding(start = 12.dp, end = 8.dp)
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_search),
+                    contentDescription = null,
+                    colorFilter = ColorFilter.tint(PulseColors.TextSecondary),
+                    modifier = Modifier.size(17.dp),
+                )
+                BasicTextField(
+                    value = searchText,
+                    onValueChange = { searchText = it },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = PulseColors.TextPrimary,
+                        fontSize = 14.sp,
+                    ),
+                    cursorBrush = SolidColor(PulseColors.Accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    decorationBox = { inner ->
+                        Box {
+                            if (searchText.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.search_hint),
+                                    color = PulseColors.TextSecondary,
+                                    fontSize = 14.sp,
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp),
+                )
+            }
+            IconButton(
+                onClick = { showSortDialog = true },
+                modifier = Modifier
+                    .padding(start = 2.dp)
+                    .size(42.dp)
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_sort),
+                    contentDescription = stringResource(R.string.cd_sort),
+                    colorFilter = ColorFilter.tint(PulseColors.TextSecondary),
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            IconButton(
+                onClick = {
+                    gridMode = !gridMode
+                    settings.gridView = gridMode
+                },
+                modifier = Modifier.size(42.dp)
+            ) {
+                Image(
+                    painter = painterResource(
+                        if (gridMode) R.drawable.ic_list else R.drawable.ic_grid
+                    ),
+                    contentDescription = stringResource(R.string.cd_view),
+                    colorFilter = ColorFilter.tint(PulseColors.TextSecondary),
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun PathBar() {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 10.dp, top = 8.dp, end = 20.dp, bottom = 2.dp)
+        ) {
+            IconButton(onClick = { navigateUp() }, modifier = Modifier.size(38.dp)) {
+                Image(
+                    painter = painterResource(R.drawable.ic_up),
+                    contentDescription = stringResource(R.string.cd_back),
+                    colorFilter = ColorFilter.tint(PulseColors.TextPrimary),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Text(
+                text = pathText,
+                color = PulseColors.TextSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    @Composable
+    private fun EntryList(listState: androidx.compose.foundation.lazy.LazyListState) {
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(
+                displayedEntries,
+                key = { index, entry -> "$index-${entry.uri}" }
+            ) { index, entry ->
+                EntryRow(
+                    entry = entry,
+                    position = index,
+                    serverId = currentServer?.id,
+                    showFolder = showFolderInSubtitle,
+                    onClick = { onEntryClick(entry) },
+                )
+                if (index < displayedEntries.lastIndex) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = PulseColors.Stroke,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun EntryGrid(gridState: androidx.compose.foundation.lazy.grid.LazyGridState) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            state = gridState,
+            contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 24.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(
+                displayedEntries,
+                key = { index, entry -> "$index-${entry.uri}" }
+            ) { _, entry ->
+                EntryGridCell(
+                    entry = entry,
+                    serverId = currentServer?.id,
+                    showFolder = showFolderInSubtitle,
+                    onClick = { onEntryClick(entry) },
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun ServerList(listState: androidx.compose.foundation.lazy.LazyListState) {
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(servers, key = { _, server -> server.id }) { index, server ->
+                ServerRow(
+                    server = server,
+                    position = index,
+                    onClick = { onServerClick(server) },
+                    onLongClick = { serverMenuTarget = server },
+                )
+                if (index < servers.lastIndex) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = PulseColors.Stroke,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    /** 空状态 + 加载指示（覆盖在列表区，加载时不显示空状态） */
+    @Composable
+    private fun EmptyAndProgress() {
+        val serverMode = networkTab && showingServerList
+        val isEmpty = if (serverMode) servers.isEmpty() else displayedEntries.isEmpty()
+        if (isEmpty && !progressVisible) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 44.dp)
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_movie),
+                    contentDescription = null,
+                    colorFilter = ColorFilter.tint(PulseColors.TextSecondary),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .alpha(0.55f),
+                )
+                Text(
+                    text = when {
+                        serverMode -> getString(R.string.empty_servers)
+                        query.isNotBlank() ->
+                            getString(R.string.no_result) + "\n" +
+                                getString(R.string.empty_search_hint)
+                        else -> emptyText
+                    },
+                    color = PulseColors.TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 16.dp),
+                )
+            }
+        }
+        if (progressVisible) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    color = PulseColors.Accent,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 弹窗
+
+    @Composable
+    private fun HomeDialogs() {
+        if (showSortDialog) SortDialog()
+
+        if (showServerDialog) {
+            ServerDialog(
+                existing = serverDialogExisting,
+                onDismiss = { showServerDialog = false },
+                onSave = { config ->
+                    serverStore.save(config)
+                    showServerDialog = false
+                    toast("已保存，正在连接…")
+                    if (!networkTab) selectTab(true)
+                    openServer(config)
+                },
+                onTest = { config -> probe(config) },
+                toast = { toast(it) },
+            )
+        }
+
+        serverMenuTarget?.let { server ->
+            MenuDialog(
+                title = server.name,
+                items = listOf("打开", "测试连接", "编辑", "删除"),
+                onDismiss = { serverMenuTarget = null },
+            ) { which ->
+                serverMenuTarget = null
+                when (which) {
+                    0 -> openServer(server)
+                    1 -> testServer(server)
+                    2 -> openServerDialog(server)
+                    3 -> deleteTarget = server
+                }
+            }
+        }
+
+        recentMenuTarget?.let { item ->
+            MenuDialog(
+                title = item.title.ifBlank { "未命名" },
+                items = listOf("从最近播放中移除"),
+                onDismiss = { recentMenuTarget = null },
+                showCancel = true,
+            ) {
+                recentMenuTarget = null
+                playbackStore.removeRecent(item.uri)
+                refreshRecents()
+            }
+        }
+
+        deleteTarget?.let { server ->
+            AlertDialog(
+                onDismissRequest = { deleteTarget = null },
+                containerColor = PulseColors.DialogSurface,
+                title = { Text("删除服务器", color = PulseColors.TextPrimary) },
+                text = {
+                    Text(
+                        "不再保存「${server.name}」的连接信息？",
+                        color = PulseColors.TextSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        deleteTarget = null
+                        serverStore.delete(server.id)
+                        showServerList()
+                    }) { Text("删除") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+                },
+            )
+        }
+
+        connectError?.let { message ->
+            AlertDialog(
+                onDismissRequest = { connectError = null },
+                containerColor = PulseColors.DialogSurface,
+                title = { Text("连接失败", color = PulseColors.TextPrimary) },
+                text = { Text(message, color = PulseColors.TextSecondary) },
+                confirmButton = {
+                    Row {
+                        TextButton(onClick = {
+                            connectError = null
+                            browse()
+                        }) { Text("重试") }
+                        TextButton(onClick = {
+                            connectError = null
+                            copyToClipboard(message)
+                        }) { Text("复制") }
+                        TextButton(onClick = {
+                            connectError = null
+                            currentServer?.let { openServerDialog(it) }
+                        }) { Text("编辑服务器") }
+                    }
+                },
+            )
+        }
+
+        pathFixOffer?.let { offer ->
+            AlertDialog(
+                onDismissRequest = { pathFixOffer = null },
+                containerColor = PulseColors.DialogSurface,
+                title = { Text("路径不对，但我试出来了", color = PulseColors.TextPrimary) },
+                text = {
+                    Text(
+                        "「${offer.current}」这台服务器上没有。\n" +
+                            "自动试到「${offer.path}」，那里有 ${offer.count} 项。\n\n" +
+                            "要不要改用它重新连接？",
+                        color = PulseColors.TextSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pathFixOffer = null
+                        val fixed = offer.server.copy(basePath = offer.path)
+                        serverStore.save(fixed)
+                        openServer(fixed)
+                    }) { Text("改用 ${offer.path}") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        pathFixOffer = null
+                        openServerDialog(offer.server)
+                    }) { Text("手动改") }
+                },
+            )
+        }
+
+        testResult?.let { result ->
+            AlertDialog(
+                onDismissRequest = { testResult = null },
+                containerColor = PulseColors.DialogSurface,
+                title = { Text("测试结果", color = PulseColors.TextPrimary) },
+                text = { Text(result.message, color = PulseColors.TextSecondary) },
+                confirmButton = {
+                    Row {
+                        TextButton(onClick = {
+                            testResult = null
+                            copyToClipboard(result.message)
+                        }) { Text("复制") }
+                        TextButton(onClick = {
+                            testResult = null
+                            openServerDialog(result.server)
+                        }) { Text("编辑") }
+                        TextButton(onClick = { testResult = null }) { Text("知道了") }
+                    }
+                },
+            )
+        }
+
+        if (showDebugLog) {
+            DebugLogDialog(
+                copyToast = "已复制，可以直接粘贴给别人",
+                clearToast = "已清空",
+                textColor = PulseColors.TextPrimary,
+                onDismiss = { showDebugLog = false },
+            )
+        }
+
+        crashNotice?.let { notice ->
+            AlertDialog(
+                onDismissRequest = { crashNotice = null },
+                containerColor = PulseColors.DialogSurface,
+                title = { Text("上次异常退出", color = PulseColors.TextPrimary) },
+                text = { Text(notice, color = PulseColors.TextSecondary) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        crashNotice = null
+                        copyToClipboard(DebugLog.dump())
+                    }) { Text("复制日志") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { crashNotice = null }) { Text("知道了") }
+                },
+            )
+        }
+    }
+
+    /** 长按菜单：标题 + 选项列（旧 setItems 等价物） */
+    @Composable
+    private fun MenuDialog(
+        title: String,
+        items: List<String>,
+        onDismiss: () -> Unit,
+        showCancel: Boolean = false,
+        onPick: (Int) -> Unit,
+    ) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = PulseColors.DialogSurface,
+            title = {
+                Text(
+                    text = title,
+                    color = PulseColors.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Column {
+                    items.forEachIndexed { index, label ->
+                        Text(
+                            text = label,
+                            color = PulseColors.TextPrimary,
+                            fontSize = 15.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPick(index) }
+                                .padding(vertical = 12.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                if (showCancel) {
+                    TextButton(onClick = onDismiss) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    /** 排序：选排序键 + 升/降序开关，选完持久化（跨启动保持） */
+    @Composable
+    private fun SortDialog() {
+        var radioIndex by remember { mutableIntStateOf(sortMode) }
+        var descending by remember { mutableStateOf(!sortAscending) }
+        val keys = listOf(
+            stringResource(R.string.sort_name),
+            stringResource(R.string.sort_time),
+            stringResource(R.string.sort_size),
+        )
+        AlertDialog(
+            onDismissRequest = { showSortDialog = false },
+            containerColor = PulseColors.DialogSurface,
+            title = {
+                Text(
+                    text = stringResource(R.string.cd_sort),
+                    color = PulseColors.TextPrimary,
+                )
+            },
+            text = {
+                Column {
+                    keys.forEachIndexed { index, label ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { radioIndex = index }
+                                .padding(vertical = 6.dp)
+                        ) {
+                            RadioButton(
+                                selected = index == radioIndex,
+                                onClick = { radioIndex = index },
+                            )
+                            Text(
+                                text = label,
+                                color = PulseColors.TextPrimary,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(start = 8.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { descending = !descending }
+                            .padding(top = 12.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.sort_descending),
+                            color = PulseColors.TextPrimary,
+                            fontSize = 14.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = descending,
+                            onCheckedChange = { descending = it },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSortDialog = false
+                    sortMode = radioIndex
+                    sortAscending = !descending
+                    settings.sortMode = sortMode
+                    settings.sortAscending = sortAscending
+                    applyEntries()
+                }) { Text(stringResource(R.string.sort_apply)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSortDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     // ------------------------------------------------------------ 搜索 / 排序 / 视图
 
-    /** 切换「本地 / 网络」分段，顺便把选中态画出来 */
+    /** 切换「本地 / 网络」分段 */
     private fun selectTab(network: Boolean) {
         networkTab = network
-        styleTab(binding.tabLocal, selected = !network)
-        styleTab(binding.tabNetwork, selected = network)
+        resetHomeScroll()
         if (network) showNetworkRoot() else showLocal()
-    }
-
-    private fun styleTab(tab: TextView, selected: Boolean) {
-        tab.setBackgroundResource(
-            if (selected) R.drawable.bg_segment_on else R.drawable.bg_segment_off
-        )
-        tab.setTextColor(
-            ContextCompat.getColor(this, if (selected) R.color.text_primary else R.color.text_secondary)
-        )
-        tab.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
     }
 
     private fun updateHeroStat(
@@ -344,7 +1112,7 @@ class MainActivity : AppCompatActivity() {
         folderCount: Int? = null,
         serverCount: Int? = null
     ) {
-        val text = when {
+        heroStat = when {
             localCount != null -> buildString {
                 append("本机 $localCount 个视频")
                 if ((folderCount ?: 0) > 0) append(" · $folderCount 个文件夹")
@@ -352,75 +1120,6 @@ class MainActivity : AppCompatActivity() {
             serverCount != null -> "$serverCount 台网络存储 · SMB / WebDAV"
             else -> return
         }
-        binding.tvHeroStat.text = text
-    }
-
-    /** 排序：选排序键 + 升/降序开关，选完持久化（跨启动保持） */
-    private fun showSortDialog() {
-        var radioIndex = sortMode
-        val keys = arrayOf(
-            getString(R.string.sort_name),
-            getString(R.string.sort_time),
-            getString(R.string.sort_size)
-        )
-        val radios = keys.mapIndexed { idx, label ->
-            android.widget.RadioButton(this).apply {
-                text = label
-                textSize = 15f
-                setPadding(0, 18, 0, 18)
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-                isChecked = (idx == sortMode)
-                id = View.generateViewId()
-                setOnClickListener { radioIndex = idx }
-            }
-        }
-        val group = android.widget.RadioGroup(this).apply {
-            orientation = android.widget.RadioGroup.VERTICAL
-            radios.forEach { addView(it) }
-        }
-        val descSwitch = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
-            text = getString(R.string.sort_descending)
-            textSize = 14f
-            isChecked = !sortAscending
-            setPadding(0, 20, 0, 8)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-        }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 16, 48, 8)
-            addView(group)
-            addView(descSwitch)
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.cd_sort)
-            .setView(root)
-            .setPositiveButton(R.string.sort_apply) { _, _ ->
-                sortMode = radioIndex
-                sortAscending = !descSwitch.isChecked
-                settings.sortMode = sortMode
-                settings.sortAscending = sortAscending
-                applyEntries()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun applyViewMode() {
-        binding.rvEntries.layoutManager =
-            if (gridMode) GridLayoutManager(this, 2) else LinearLayoutManager(this)
-        binding.rvEntries.setPadding(
-            if (gridMode) 10 else 0, binding.rvEntries.paddingTop,
-            if (gridMode) 10 else 0, binding.rvEntries.paddingBottom
-        )
-        entryAdapter.grid = gridMode
-        // 网格不画发丝线，列表才画
-        hairlineDecoration?.let { deco ->
-            val has = (0 until binding.rvEntries.itemDecorationCount)
-                .any { binding.rvEntries.getItemDecorationAt(it) === deco }
-            if (gridMode && has) binding.rvEntries.removeItemDecoration(deco)
-            if (!gridMode && !has) binding.rvEntries.addItemDecoration(deco)
-        }
-        binding.btnView.setImageResource(if (gridMode) R.drawable.ic_list else R.drawable.ic_grid)
     }
 
     /** 把一份完整数据交给列表：先过滤再排序，然后统一处理空状态 */
@@ -434,39 +1133,31 @@ class MainActivity : AppCompatActivity() {
         val localRootSearch = currentServer == null && localFolder == null && query.isNotBlank()
         val base = if (localRootSearch) localVideos else sourceEntries
         // 「全部视频」和跨文件夹搜索结果里，副标题带上所属文件夹
-        entryAdapter.showFolder = localRootSearch ||
+        showFolderInSubtitle = localRootSearch ||
             (currentServer == null && localFolder == FOLDER_ALL)
-        entryAdapter.serverId = currentServer?.id
-        val sorted = EntryListLogic.filterAndSort(
+        displayedEntries = EntryListLogic.filterAndSort(
             base = base,
             query = query,
             sortMode = sortMode,
             ascending = sortAscending,
             pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
         )
-        entryAdapter.submitEntries(sorted)
-        binding.rvEntries.post { updateHeroForScroll() }
-        val isEmpty = sorted.isEmpty()
-        binding.emptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
-        if (isEmpty) {
-            binding.tvEmpty.text = if (query.isNotBlank()) {
-                getString(R.string.no_result) + "\n" + getString(R.string.empty_search_hint)
-            } else emptyText
-        }
     }
 
     // ------------------------------------------------------------ 最近播放
 
     private fun refreshRecents() {
         val items = playbackStore.recents()
-        val show = items.isNotEmpty() &&
-            currentServer == null &&
-            !networkTab &&
-            localFolder == null
-        wantRecent = show
-        applyHeroVisibility()
-        if (show) recentAdapter.submitList(items.take(8))
-        refreshContinueRow(items)
+        // 本地根与网络根都显示最近播放；进本地文件夹/服务器目录才隐藏
+        val show = HeroCollapseLogic.shouldShowRecent(
+            hasItems = items.isNotEmpty(),
+            inLocalFolder = localFolder != null,
+            inRemoteDirectory = crumbs.isNotEmpty()
+        )
+        showRecent = show
+        if (show) recents = items.take(8)
+        refreshContinueRow(if (show) items else emptyList())
+        if (!show && !showContinue) collapsePx = 0f
     }
 
     /** Hero 卡「继续播放」：最近一条没看完的（>30s 且离结尾 >30s） */
@@ -475,58 +1166,31 @@ class MainActivity : AppCompatActivity() {
             it.position > 30_000L && (it.duration <= 0 || it.position < it.duration - 30_000L)
         }
         continueTarget = target
-        if (target == null) {
-            wantContinue = false
-            applyHeroVisibility()
-            return
-        }
-        val label = getString(R.string.continue_hint, formatMs(target.position))
-        binding.tvContinueTitle.text = target.title
-        binding.tvContinueLabel.text = label
-        binding.pbContinue.progress = (target.progress * 100).toInt()
-        VideoThumbLoader.bind(
-            binding.ivContinueThumb, binding.continuePlaceholder,
-            target.uri, target.serverId, false
-        )
-        wantContinue = true
-        applyHeroVisibility()
+        showContinue = target != null
     }
-
-    private fun formatMs(ms: Long): String = TextFormat.formatClockPadded(ms)
 
     private fun onRecentClick(item: RecentItem) {
         // 最近播放本身就是一个列表：按当前显示顺序带过去，serverId 逐条带上，跨服务器也能切
-        val recents = playbackStore.recents().take(8)
-        val index = recents.indexOfFirst { it.uri == item.uri }
+        val recentList = playbackStore.recents().take(8)
+        val index = recentList.indexOfFirst { it.uri == item.uri }
         startActivity(
             Intent(this, PlayerActivity::class.java).apply {
                 putExtra(PlayerActivity.EXTRA_URI, item.uri)
                 putExtra(PlayerActivity.EXTRA_TITLE, item.title)
                 item.serverId?.let { putExtra(PlayerActivity.EXTRA_SERVER_ID, it) }
                 putStringArrayListExtra(
-                    PlayerActivity.EXTRA_URIS, ArrayList(recents.map { it.uri })
+                    PlayerActivity.EXTRA_URIS, ArrayList(recentList.map { it.uri })
                 )
                 putStringArrayListExtra(
-                    PlayerActivity.EXTRA_TITLES, ArrayList(recents.map { it.title })
+                    PlayerActivity.EXTRA_TITLES, ArrayList(recentList.map { it.title })
                 )
                 putStringArrayListExtra(
                     PlayerActivity.EXTRA_SERVER_IDS,
-                    ArrayList(recents.map { it.serverId.orEmpty() })
+                    ArrayList(recentList.map { it.serverId.orEmpty() })
                 )
                 putExtra(PlayerActivity.EXTRA_INDEX, index.coerceAtLeast(0))
             }
         )
-    }
-
-    private fun onRecentLongClick(item: RecentItem) {
-        MaterialAlertDialogBuilder(this)
-            .setTitle(item.title.ifBlank { "未命名" })
-            .setItems(arrayOf("从最近播放中移除")) { _, _ ->
-                playbackStore.removeRecent(item.uri)
-                refreshRecents()
-            }
-            .setNegativeButton("取消", null)
-            .show()
     }
 
     // ------------------------------------------------------------ 本地视频
@@ -550,14 +1214,12 @@ class MainActivity : AppCompatActivity() {
         permissionLauncher.launch(permissions)
     }
 
-    private var localLoaded = false
-
     private fun loadLocalVideos() {
         lifecycleScope.launch {
-            binding.progress.visibility = View.VISIBLE
+            progressVisible = true
             val videos = runCatching { LocalVideoRepository.loadVideos(this@MainActivity) }
                 .getOrDefault(emptyList())
-            binding.progress.visibility = View.GONE
+            progressVisible = false
             localVideos = videos
             updateHeroStat(localCount = videos.size, folderCount = folderGroups(videos).size)
             localLoaded = true
@@ -585,23 +1247,18 @@ class MainActivity : AppCompatActivity() {
 
     /** 本机标签页：总览显示文件夹，进到某个文件夹后显示里面的视频 */
     private fun renderLocal() {
+        resetHomeScroll()
         currentServer = null
         showingServerList = true
         crumbs.clear()
-        binding.btnAddServer.visibility = View.GONE
-        binding.searchBar.visibility = View.VISIBLE
-        ensureEntryListMode()
-
         val folder = localFolder
         if (folder == null) {
-            binding.pathBar.visibility = View.GONE
             emptyText = getString(R.string.empty_local)
-            entryAdapter.showFolder = false
+            showFolderInSubtitle = false
             submitEntries(buildFolderEntries())
             updateHeroStat(localCount = localVideos.size, folderCount = folderGroups(localVideos).size)
         } else {
-            binding.pathBar.visibility = View.VISIBLE
-            binding.tvPath.text = getString(R.string.local_library) + " / " + folderLabel(folder)
+            pathText = getString(R.string.local_library) + " / " + folderLabel(folder)
             emptyText = getString(R.string.empty_folder)
             submitEntries(
                 if (folder == FOLDER_ALL) localVideos else localVideos.filter { it.folder == folder }
@@ -636,13 +1293,9 @@ class MainActivity : AppCompatActivity() {
         currentServer = null
         showingServerList = true
         crumbs.clear()
-        binding.pathBar.visibility = View.GONE
-        binding.btnAddServer.visibility = View.GONE
-        binding.searchBar.visibility = View.VISIBLE
-        ensureEntryListMode()
         refreshRecents()
         if (localLoaded) {
-            lifecycleScope.launch { loadLocalVideos() }
+            loadLocalVideos()
         } else if (hasVideoPermission()) {
             loadLocalVideos()
         } else {
@@ -657,31 +1310,19 @@ class MainActivity : AppCompatActivity() {
         if (server == null || crumbs.isEmpty()) {
             showServerList()
         } else {
-            binding.pathBar.visibility = View.VISIBLE
-            binding.btnAddServer.visibility = View.GONE
             browse()
         }
     }
 
     private fun showServerList() {
+        resetHomeScroll()
         currentServer = null
         showingServerList = true
         crumbs.clear()
-        binding.pathBar.visibility = View.GONE
-        binding.btnAddServer.visibility = View.VISIBLE
-        binding.searchBar.visibility = View.GONE
-        wantRecent = false
-        wantContinue = false
-        applyHeroVisibility()
-        if (binding.rvEntries.layoutManager !is LinearLayoutManager ||
-            binding.rvEntries.layoutManager is GridLayoutManager
-        ) binding.rvEntries.layoutManager = LinearLayoutManager(this)
-        val servers = serverStore.loadAll()
-        serverAdapter.submitServers(servers)
+        // 服务器列表是网络根：最近播放照常显示在上面，不留空位
+        refreshRecents()
+        servers = serverStore.loadAll()
         updateHeroStat(serverCount = servers.size)
-        if (binding.rvEntries.adapter !== serverAdapter) binding.rvEntries.adapter = serverAdapter
-        binding.emptyState.visibility = if (servers.isEmpty()) View.VISIBLE else View.GONE
-        binding.tvEmpty.text = getString(R.string.empty_servers)
     }
 
     private fun openServer(server: ServerConfig) {
@@ -691,6 +1332,7 @@ class MainActivity : AppCompatActivity() {
                 "路径=${if (server.type == ServerType.WEBDAV) server.basePath.ifBlank { "/" } else server.share.ifBlank { "(列共享)" }}，" +
                 "HTTPS=${server.https}，忽略证书=${server.allowInsecure}）"
         )
+        resetHomeScroll()
         currentServer = server
         showingServerList = false
         crumbs.clear()
@@ -705,18 +1347,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun browse() {
+        resetHomeScroll()
         val server = currentServer ?: return
         val target = crumbs.lastOrNull()?.target ?: ""
         showingServerList = false
-        ensureEntryListMode()
-        binding.pathBar.visibility = View.VISIBLE
-        binding.btnAddServer.visibility = View.GONE
-        binding.searchBar.visibility = View.VISIBLE
-        wantRecent = false
-        wantContinue = false
-        applyHeroVisibility()
-        binding.progress.visibility = View.VISIBLE
-        binding.emptyState.visibility = View.GONE
+        refreshRecents()
+        progressVisible = true
 
         lifecycleScope.launch {
             try {
@@ -729,7 +1365,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 emptyText = getString(R.string.empty_folder)
                 submitEntries(emptyList())
-                binding.progress.visibility = View.GONE
+                progressVisible = false
                 val message = e.message ?: e.javaClass.simpleName
                 // 404 基本都是挂载路径不对，直接帮用户试一遍常见路径，别让他自己猜
                 if (server.type == ServerType.WEBDAV && message.contains("404") && !probingPath) {
@@ -740,7 +1376,7 @@ class MainActivity : AppCompatActivity() {
                 updateBreadcrumb()
                 return@launch
             }
-            binding.progress.visibility = View.GONE
+            progressVisible = false
             updateBreadcrumb()
         }
     }
@@ -751,9 +1387,9 @@ class MainActivity : AppCompatActivity() {
     private fun offerPathFix(server: ServerConfig, rawMessage: String) {
         probingPath = true
         lifecycleScope.launch {
-            binding.progress.visibility = View.VISIBLE
+            progressVisible = true
             val result = runCatching { WebDavClient(server).findWorkingBase(skipPath = server.basePath) }.getOrNull()
-            binding.progress.visibility = View.GONE
+            progressVisible = false
             probingPath = false
 
             if (result == null || result.foundPath == null) {
@@ -777,70 +1413,24 @@ class MainActivity : AppCompatActivity() {
                 showConnectError(rawMessage)
                 return@launch
             }
-            MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("路径不对，但我试出来了")
-                .setMessage(
-                    "「$current」这台服务器上没有。\n" +
-                        "自动试到「$path」，那里有 $count 项。\n\n" +
-                        "要不要改用它重新连接？"
-                )
-                .setPositiveButton("改用 $path") { _, _ ->
-                    val fixed = server.copy(basePath = path)
-                    serverStore.save(fixed)
-                    openServer(fixed)
-                }
-                .setNegativeButton("手动改") { _, _ -> showServerDialog(server) }
-                .show()
+            pathFixOffer = PathFixOffer(server, current, path, count)
         }
     }
 
     /** 连接失败时给完整原因 + 就地编辑入口 + 一键复制，比一行 Toast 有用得多 */
     private fun showConnectError(message: String) {
-        MaterialAlertDialogBuilder(this)
-            .setTitle("连接失败")
-            .setMessage(message)
-            .setPositiveButton("编辑服务器") { _, _ ->
-                currentServer?.let { showServerDialog(it) }
-            }
-            .setNeutralButton("重试") { _, _ -> browse() }
-            .setNegativeButton("复制") { _, _ -> copyToClipboard(message) }
-            .show()
+        connectError = message
         DebugLog.log("UI", "连接失败弹窗：${message.lineSequence().firstOrNull()}")
     }
 
     private fun copyToClipboard(text: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("PulseVideo", text))
+        copyTextToClipboard(this, text)
         Toast.makeText(this, "已复制，可以直接粘贴给别人", Toast.LENGTH_SHORT).show()
-    }
-
-    /** 调试日志：最近 400 条连接/请求记录，一键复制成文字 */
-    private fun showDebugLog() {
-        val scroll = android.widget.ScrollView(this)
-        val text = TextView(this).apply {
-            text = DebugLog.dump()
-            textSize = 11f
-            setTextColor(androidx.core.content.ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-            typeface = android.graphics.Typeface.MONOSPACE
-            setPadding(40, 32, 40, 32)
-            setTextIsSelectable(true)
-        }
-        scroll.addView(text)
-        MaterialAlertDialogBuilder(this)
-            .setTitle("调试日志")
-            .setView(scroll)
-            .setPositiveButton("复制全部") { _, _ -> copyToClipboard(DebugLog.dump()) }
-            .setNeutralButton("清空") { _, _ ->
-                DebugLog.clear()
-                Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("关闭", null)
-            .show()
     }
 
     private fun updateBreadcrumb() {
         val names = crumbs.map { it.name }
-        binding.tvPath.text = when {
+        pathText = when {
             names.isEmpty() -> currentServer?.name.orEmpty()
             names.size <= 3 -> names.joinToString(" / ")
             else -> names.first() + " / … / " + names.takeLast(2).joinToString(" / ")
@@ -852,7 +1442,7 @@ class MainActivity : AppCompatActivity() {
             // 本地文件夹 → 回到文件夹总览
             if (localFolder != null) {
                 localFolder = null
-                binding.etSearch.setText("")
+                searchText = ""
                 query = ""
                 renderLocal()
             }
@@ -870,45 +1460,12 @@ class MainActivity : AppCompatActivity() {
         openServer(server)
     }
 
-    private fun onServerLongClick(server: ServerConfig) {
-        val items = arrayOf("打开", "测试连接", "编辑", "删除")
-        MaterialAlertDialogBuilder(this)
-            .setTitle(server.name)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> openServer(server)
-                    1 -> testServer(server)
-                    2 -> showServerDialog(server)
-                    3 -> confirmDelete(server)
-                }
-            }
-            .show()
-    }
-
-    private fun confirmDelete(server: ServerConfig) {
-        MaterialAlertDialogBuilder(this)
-            .setTitle("删除服务器")
-            .setMessage("不再保存「${server.name}」的连接信息？")
-            .setPositiveButton("删除") { _, _ ->
-                serverStore.delete(server.id)
-                if (currentServer?.id == server.id) showServerList() else showServerList()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
     private fun testServer(server: ServerConfig) {
         lifecycleScope.launch {
-            binding.progress.visibility = View.VISIBLE
+            progressVisible = true
             val result = probe(server)
-            binding.progress.visibility = View.GONE
-            MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("测试结果")
-                .setMessage(result)
-                .setPositiveButton("知道了", null)
-                .setNeutralButton("编辑") { _, _ -> showServerDialog(server) }
-                .setNegativeButton("复制") { _, _ -> copyToClipboard(result) }
-                .show()
+            progressVisible = false
+            testResult = TestResult(server, result)
         }
     }
 
@@ -939,129 +1496,9 @@ class MainActivity : AppCompatActivity() {
         "❌ ${e.message ?: e.javaClass.simpleName}"
     }
 
-    // ------------------------------------------------------------ 新建 / 编辑服务器
-
-    private fun showServerDialog(existing: ServerConfig?) {
-        val dialogBinding = DialogAddServerBinding.inflate(layoutInflater)
-        val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle(if (existing == null) "添加服务器" else "编辑服务器")
-            .setView(dialogBinding.root)
-            .setPositiveButton("保存", null)
-            .setNegativeButton("取消", null)
-            .create()
-
-        // 回填
-        existing?.let { c ->
-            dialogBinding.etName.setText(c.name)
-            dialogBinding.etHost.setText(
-                if (c.port in 1..65535) "${c.host}:${c.port}" else c.host
-            )
-            dialogBinding.etPort.setText(c.port.toString())
-            dialogBinding.etShare.setText(if (c.type == ServerType.SMB) c.share else c.basePath)
-            dialogBinding.etUser.setText(c.username)
-            dialogBinding.etPassword.setText(c.password)
-            dialogBinding.swHttps.isChecked = c.https
-            dialogBinding.swInsecure.isChecked = c.allowInsecure
-            dialogBinding.swSmb1.isChecked = c.forceSmb1
-            dialogBinding.groupType.check(
-                if (c.type == ServerType.SMB) R.id.btnTypeSmb else R.id.btnTypeWebdav
-            )
-        }
-
-        fun currentType(): ServerType =
-            if (dialogBinding.groupType.checkedButtonId == R.id.btnTypeWebdav) {
-                ServerType.WEBDAV
-            } else {
-                ServerType.SMB
-            }
-
-        fun applyType(resetPort: Boolean = true) {
-            val isSmb = currentType() == ServerType.SMB
-            dialogBinding.layoutShare.hint =
-                getString(if (isSmb) R.string.hint_smb_share else R.string.hint_dav_path)
-            dialogBinding.swHttps.visibility = if (isSmb) View.GONE else View.VISIBLE
-            dialogBinding.swSmb1.visibility = if (isSmb) View.VISIBLE else View.GONE
-            dialogBinding.swInsecure.visibility =
-                if (isSmb || !dialogBinding.swHttps.isChecked) View.GONE else View.VISIBLE
-            if (resetPort) {
-                val text = dialogBinding.etPort.text.toString()
-                val defaultSays = setOf("", "445", "80", "443")
-                if (text in defaultSays) {
-                    dialogBinding.etPort.setText(
-                        when {
-                            isSmb -> "445"
-                            dialogBinding.swHttps.isChecked -> "443"
-                            else -> "80"
-                        }
-                    )
-                }
-            }
-        }
-
-        // 从输入框读出配置，顺便把「地址里带端口」这种情况处理好
-        fun readConfig(): ServerConfig? {
-            val parsed = ServerInput.parseHost(dialogBinding.etHost.text.toString())
-            if (parsed == null) {
-                toast("地址不能为空")
-                return null
-            }
-            val type = currentType()
-            val hostPart = parsed.host
-            val port = ServerInput.resolvePort(
-                inlinePort = parsed.inlinePort,
-                portText = dialogBinding.etPort.text.toString(),
-                defaultPort = when (type) {
-                    ServerType.SMB -> 445
-                    ServerType.WEBDAV -> if (dialogBinding.swHttps.isChecked) 443 else 80
-                }
-            )
-            val share = dialogBinding.etShare.text.toString().trim()
-            return ServerConfig(
-                id = existing?.id ?: UUID.randomUUID().toString(),
-                type = type,
-                name = dialogBinding.etName.text.toString().trim().ifBlank { hostPart },
-                host = hostPart,
-                port = port,
-                share = if (type == ServerType.SMB) share else "",
-                basePath = if (type == ServerType.WEBDAV) share else "",
-                https = dialogBinding.swHttps.isChecked,
-                username = dialogBinding.etUser.text.toString().trim(),
-                password = dialogBinding.etPassword.text.toString(),
-                allowInsecure = dialogBinding.swInsecure.isChecked,
-                forceSmb1 = dialogBinding.swSmb1.isChecked
-            )
-        }
-
-        dialogBinding.groupType.addOnButtonCheckedListener { _, _, isChecked ->
-            if (isChecked) applyType()
-        }
-        dialogBinding.swHttps.setOnCheckedChangeListener { _, _ -> applyType(resetPort = true) }
-        applyType(resetPort = existing == null)
-
-        dialogBinding.btnTest.setOnClickListener {
-            val config = readConfig() ?: return@setOnClickListener
-            dialogBinding.btnTest.isEnabled = false
-            dialogBinding.tvTestResult.text = "正在连接…"
-            dialogBinding.tvTestResult.visibility = View.VISIBLE
-            lifecycleScope.launch {
-                val result = probe(config)
-                dialogBinding.tvTestResult.text = result
-                dialogBinding.btnTest.isEnabled = true
-            }
-        }
-
-        dialog.setOnShowListener {
-            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
-                .setOnClickListener {
-                    val config = readConfig() ?: return@setOnClickListener
-                    serverStore.save(config)
-                    dialog.dismiss()
-                    toast("已保存，正在连接…")
-                    if (!networkTab) selectTab(true)
-                    openServer(config)
-                }
-        }
-        dialog.show()
+    private fun openServerDialog(existing: ServerConfig?) {
+        serverDialogExisting = existing
+        showServerDialog = true
     }
 
     // ------------------------------------------------------------ 播放入口
@@ -1071,7 +1508,7 @@ class MainActivity : AppCompatActivity() {
         // 本机文件夹：进到目录里看视频
         if (entry.isLocalFolder) {
             localFolder = entry.folder
-            binding.etSearch.setText("")
+            searchText = ""
             query = ""
             renderLocal()
             return
@@ -1089,7 +1526,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         // 把当前列表里所有视频一起带进播放页，播放页就能显示列表、切上一个/下一个
-        val videos = entryAdapter.currentList.filter { !it.isDirectory }
+        val videos = displayedEntries.filter { !it.isDirectory }
         val index = videos.indexOfFirst { it.uri == entry.uri }
         startActivity(Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_URI, entry.uri)
@@ -1112,22 +1549,11 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------ 杂项
 
     private fun showEmpty(message: String) {
-        binding.emptyState.visibility = View.VISIBLE
-        binding.tvEmpty.text = message
+        emptyText = message
     }
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        when {
-            currentServer != null && !showingServerList && crumbs.size > 1 -> navigateUp()
-            currentServer != null -> showServerList()
-            localFolder != null -> navigateUp()
-            else -> super.onBackPressed()
-        }
     }
 
     private companion object {

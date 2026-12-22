@@ -1,5 +1,6 @@
 plugins {
     id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -11,8 +12,8 @@ android {
         applicationId = "com.pulse.player"
         minSdk = 26 // libmpv 软解兜底要求 API 26+
         targetSdk = 34
-        versionCode = 26
-        versionName = "3.18"
+        versionCode = 27
+        versionName = "4.0"
         // libmpv 只带 arm64
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -62,7 +63,8 @@ android {
     }
 
     buildFeatures {
-        viewBinding = true
+        // Compose 迁移完成（阶段4）：全部页面 Compose，无 XML 布局/ViewBinding
+        compose = true
     }
 
     packaging {
@@ -83,9 +85,17 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
-    implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.activity:activity-ktx:1.9.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+
+    // Compose（MuMusic 已验证组合）：BOM 统一版本，不引入 material-icons-extended，
+    // 图标复用现有 ic_*.xml 向量图 painterResource
+    implementation(platform("androidx.compose:compose-bom:2025.10.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.3")
 
     // Media3：播放内核 + 视频渲染控件 + OkHttp 数据源
     implementation("androidx.media3:media3-exoplayer:1.4.1")

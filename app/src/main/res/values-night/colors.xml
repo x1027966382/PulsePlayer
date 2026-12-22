@@ -5,17 +5,9 @@
     <color name="bg">#000000</color>
     <color name="surface">#0B0B0B</color>
     <color name="surface_alt">#141311</color>
-    <color name="panel_top">#000000</color>
     <color name="accent">#C8803C</color>
-    <!-- teal 已退役：保留令牌名兼容旧引用，值改为暖灰 -->
-    <color name="accent_teal">#9A968E</color>
     <color name="text_primary">#F5F2EB</color>
     <color name="text_secondary">#9A968E</color>
     <color name="track">#2B2B2B</color>
     <color name="stroke">#23211E</color>
-    <color name="thumb_placeholder">#171512</color>
-
-    <!-- 播放页固定深色，不跟随主题 -->
-    <color name="player_text">#F5F2EB</color>
-    <color name="player_chip">#66000000</color>
 </resources>

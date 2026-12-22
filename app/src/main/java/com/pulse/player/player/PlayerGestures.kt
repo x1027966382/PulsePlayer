@@ -22,10 +22,10 @@ import kotlin.math.abs
  * 锁定时整层失效，所有事件交给上层，防止误触。
  */
 class PlayerGestures(
-    private val activity: PlayerActivity
+    private val activity: PlayerActivity,
+    private val view: View
 ) : GestureDetector.SimpleOnGestureListener() {
 
-    private val view: View = activity.binding.playerView
     private val detector = GestureDetector(view.context, this)
     private val touchSlop = ViewConfiguration.get(view.context).scaledTouchSlop
     private val settings = SettingsStore(view.context)

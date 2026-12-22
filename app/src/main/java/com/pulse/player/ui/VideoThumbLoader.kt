@@ -79,6 +79,10 @@ object VideoThumbLoader {
     private val waiters = java.util.Collections.synchronizedMap(
         mutableMapOf<String, MutableList<Pair<java.lang.ref.WeakReference<ImageView>, java.lang.ref.WeakReference<View>>>>()
     )
+    /** Compose 版等待者（loadBitmap）：与 View 版共用内存/磁盘缓存、失败表与串行队列 */
+    private val bitmapWaiters = java.util.Collections.synchronizedMap(
+        mutableMapOf<String, MutableList<(Bitmap?) -> Unit>>()
+    )
 
     @Synchronized
     fun init(context: Context) {
@@ -93,6 +97,71 @@ object VideoThumbLoader {
         }
         // init 多在主线程 bind 时触发，listFiles+排序别占主线程
         worker.execute { runCatching { trimDisk() } }
+    }
+
+    /** 内存缓存直查：Compose 首帧同步拿到图，避免滚动回来先闪占位 */
+    fun cached(uri: String): Bitmap? =
+        if (::memory.isInitialized) memory.get(uri) else null
+
+    /**
+     * Compose 版取图（produceState 消费）：与 bind() 同一套缓存/去重/失败重试/
+     * 串行抽帧队列，只是结果以 Bitmap 回调而不是塞进 ImageView。
+     * 目录/虚拟文件夹直接返回 null 显示占位。
+     */
+    suspend fun loadBitmap(
+        context: Context,
+        uri: String,
+        serverId: String?,
+        isDirectory: Boolean
+    ): Bitmap? {
+        init(context)
+        if (isDirectory || uri.startsWith("pulse-folder://")) return null
+        memory.get(uri)?.let { return it }
+        val failedTime = failedAt[uri]
+        if (failedTime != null && System.currentTimeMillis() - failedTime < FAIL_RETRY_MS) {
+            return null
+        }
+        return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            val resume: (Bitmap?) -> Unit = { bmp ->
+                if (cont.isActive) cont.resumeWith(Result.success(bmp))
+            }
+            synchronized(bitmapWaiters) {
+                val list = bitmapWaiters[uri]
+                if (list != null) {
+                    list.add(resume)
+                    return@suspendCancellableCoroutine
+                }
+                bitmapWaiters[uri] = mutableListOf(resume)
+            }
+            worker.execute {
+                try {
+                    var generated = false
+                    val bitmap = memory.get(uri) ?: readDisk(uri)
+                        ?: generate(uri, serverId)?.also { generated = true }
+                    val targets = synchronized(bitmapWaiters) {
+                        bitmapWaiters.remove(uri)
+                    }.orEmpty()
+                    if (bitmap != null) {
+                        memory.put(uri, bitmap)
+                        failedAt.remove(uri)
+                        if (generated) writeDisk(uri, bitmap)
+                    } else {
+                        synchronized(failedAt) {
+                            if (failedAt.size >= 512) failedAt.clear()
+                            failedAt[uri] = System.currentTimeMillis()
+                        }
+                    }
+                    targets.forEach { it(bitmap) }
+                } catch (t: Throwable) {
+                    DebugLog.log("THUMB", "缩略图生成失败，退回占位", t)
+                    val targets = synchronized(bitmapWaiters) {
+                        bitmapWaiters.remove(uri)
+                    }.orEmpty()
+                    synchronized(failedAt) { failedAt[uri] = System.currentTimeMillis() }
+                    targets.forEach { it(null) }
+                }
+            }
+        }
     }
 
     /** 给列表 / 网格 / 最近播放 / billboard 绑定缩略图；目录项传 isDirectory = true 直接显示占位 */
@@ -112,6 +181,8 @@ object VideoThumbLoader {
             icon.visibility = View.VISIBLE
             return
         }
+        // 同 uri 且图已在显示：直接返回，不清图不重排队，滚动重绑不闪
+        if (sameUri && thumb.drawable != null && thumb.visibility == View.VISIBLE) return
         memory.get(uri)?.let {
             show(thumb, icon, uri, it)
             return

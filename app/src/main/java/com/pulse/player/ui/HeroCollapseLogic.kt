@@ -1,28 +1,26 @@
 package com.pulse.player.ui
 
 /**
- * 首页 hero（billboard + 最近播放）折叠纯逻辑。
+ * 首页 hero（billboard + 最近播放）显隐纯逻辑。
  *
- * 只看列表滚动位置，不看速度：回顶（offset=0）完全展开，
- * 下滑到 collapseDistance 完全折叠，中间按位置线性插值跟手。
- * 旧实现用单次 dy>12 的速度阈值，慢滑永远不触发、快滑才触发，
- * 且展开要求在顶部快速上滑——慢慢滑回顶部最近播放不出现。
+ * 折叠动画本身交给 Material AppBarLayout 嵌套滚动
+ * （layout_scrollFlags="scroll|snap"，官方成熟做法）：滚动量由 AppBar
+ * 消费，hero 随手指 1:1 收起/展开，列表高度恒定。
+ * 旧实现在 onScrolled 里逐帧改 hero 高度+透明度并用
+ * computeVerticalScrollOffset 估算位置：每帧 requestLayout 使列表
+ * 视口缩放、holder 重绑，真机滑动闪屏；切标签后偏移残留又让
+ * hero 比例错位留空位。已整体废弃，不再手算比例/高度。
  */
 object HeroCollapseLogic {
 
-    /** offset 处 hero 展开比例 1=全展开 0=全折叠。 */
-    fun fraction(scrollOffsetPx: Int, collapseDistancePx: Int): Float {
-        if (collapseDistancePx <= 0) return 1f
-        if (scrollOffsetPx <= 0) return 1f
-        if (scrollOffsetPx >= collapseDistancePx) return 0f
-        return 1f - scrollOffsetPx.toFloat() / collapseDistancePx
-    }
-
-    /** 折叠距离：hero 全高的一半多一点，滑半屏内收完，又不至于一碰就没。 */
-    fun collapseDistance(heroFullHeightPx: Int): Int =
-        (heroFullHeightPx * 3 / 5).coerceAtLeast(1)
-
-    /** 当前比例下 hero 高度 px（高度与透明度同比例同步）。 */
-    fun heightFor(fullHeightPx: Int, fraction: Float): Int =
-        (fullHeightPx * fraction.coerceIn(0f, 1f)).toInt()
+    /**
+     * 最近播放/继续播放是否显示：本地根与网络根（服务器列表）都显示，
+     * 进本地文件夹或服务器目录才隐藏。切标签立即按此刷新，
+     * 不等 onResume、不留空位。
+     */
+    fun shouldShowRecent(
+        hasItems: Boolean,
+        inLocalFolder: Boolean,
+        inRemoteDirectory: Boolean
+    ): Boolean = hasItems && !inLocalFolder && !inRemoteDirectory
 }

@@ -57,31 +57,6 @@
         <item name="materialAlertDialogTheme">@style/Theme.Pulse.Dialog</item>
     </style>
 
-    <style name="Widget.Pulse.SeekBar" parent="Widget.AppCompat.SeekBar">
-        <item name="android:maxHeight">3dp</item>
-        <item name="android:minHeight">3dp</item>
-        <item name="android:progressTint">@color/accent</item>
-        <item name="android:progressBackgroundTint">@color/track</item>
-        <item name="android:thumbTint">@color/text_primary</item>
-        <item name="android:splitTrack">false</item>
-    </style>
 
-    <style name="Widget.Pulse.IconButton" parent="">
-        <item name="android:layout_width">46dp</item>
-        <item name="android:layout_height">46dp</item>
-        <item name="android:padding">11dp</item>
-        <item name="android:background">?attr/selectableItemBackgroundBorderless</item>
-        <item name="android:scaleType">fitCenter</item>
-        <item name="tint">@color/text_secondary</item>
-    </style>
 
-    <!-- 眉题：小字大字距，编辑排版的分组标题 -->
-    <style name="Text.Pulse.SectionTitle" parent="">
-        <item name="android:layout_width">wrap_content</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:textColor">@color/text_secondary</item>
-        <item name="android:textSize">11sp</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:letterSpacing">0.18</item>
-    </style>
 </resources>

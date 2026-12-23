@@ -6,8 +6,8 @@ package com.pulse.player.data
  * 排序键与 MainActivity 的 SORT_* 常量对应：0=名称 / 1=时间 / 2=大小。
  * 文件夹永远排在文件前面；[pinnedUri]（「全部视频」虚拟文件夹）永远置顶且不参与排序。
  *
- * 注意：名称排序的升/降方向与时间、大小相反（ascending=true 时名称是 Z->A），
- * 这是拆分前的既有行为，本次原样保留；是否修正需真机确认后再单独改。
+ * 名称升/降与时间、大小一致：ascending=true 为 A->Z / 旧->新 / 小->大。
+ * （旧版名称方向是反的，SettingsStore 迁移时会翻转已存偏好保持观感不变。）
  */
 object EntryListLogic {
 
@@ -51,14 +51,22 @@ object EntryListLogic {
                 val keyed = rest.map { it to it.name.lowercase() }
                 val cmp = if (ascending) {
                     compareByDescending<Pair<MediaEntry, String>> { it.first.isDirectory }
-                        .thenByDescending { it.second }
+                        .thenBy { it.second }
                 } else {
                     compareByDescending<Pair<MediaEntry, String>> { it.first.isDirectory }
-                        .thenBy { it.second }
+                        .thenByDescending { it.second }
                 }
                 keyed.sortedWith(cmp).map { it.first }
             }
         }
         return pinned + sorted
     }
+
+    /**
+     * 名称方向修正的偏好迁移：旧版名称升/降是反的，当前正按名称排序时
+     * 翻转已存 ascending，修正后看到的顺序与修正前一致（防观感突变）；
+     * 当前按时间/大小排序时方向本来就对，不翻（之后切到名称即新语义）。
+     */
+    fun migratedAscending(sortMode: Int, ascending: Boolean): Boolean =
+        if (sortMode == SORT_NAME) !ascending else ascending
 }

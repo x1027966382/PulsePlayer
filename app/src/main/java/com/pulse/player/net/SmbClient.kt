@@ -79,8 +79,16 @@ object SmbClient {
         }
     }
 
-    /** [path] 形如 "" (列共享) 或 "share/dir/" */
-    suspend fun list(server: ServerConfig, path: String): List<MediaEntry> =
+    /**
+     * [path] 形如 "" (列共享) 或 "share/dir/"。
+     * [includeSubtitles] 为真时连同名字幕文件一起返回（播放页找同目录字幕用），
+     * 首页浏览默认不带，列表里不出现字幕文件。
+     */
+    suspend fun list(
+        server: ServerConfig,
+        path: String,
+        includeSubtitles: Boolean = false
+    ): List<MediaEntry> =
         withContext(Dispatchers.IO) {
             checkPort(server)
             val ctx = createContext(server)
@@ -111,7 +119,9 @@ object SmbClient {
                     val display = name.trimEnd('/')
                     if (display.isBlank()) continue
                     val isDir = runCatching { child.isDirectory }.getOrDefault(false)
-                    if (!isDir && !WebDavClient.isVideoFile(display)) continue
+                    if (!isDir && !WebDavClient.isVideoFile(display) &&
+                        !(includeSubtitles && com.pulse.player.data.SubtitleMatch.isSubtitleFile(display))
+                    ) continue
                     result += MediaEntry(
                         name = display,
                         uri = runCatching { child.url.toString() }.getOrDefault(""),

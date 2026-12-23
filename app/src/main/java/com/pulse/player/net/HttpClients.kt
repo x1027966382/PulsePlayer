@@ -2,12 +2,18 @@ package com.pulse.player.net
 
 import android.annotation.SuppressLint
 import com.pulse.player.data.ServerConfig
+import okhttp3.Authenticator
 import okhttp3.ConnectionSpec
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.Route
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -71,13 +77,10 @@ object HttpClients {
         var builder = baseClient.newBuilder()
 
         if (server.username.isNotBlank()) {
-            val credential = Credentials.basic(server.username, server.password, Charsets.UTF_8)
-            builder = builder.addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header("Authorization", credential)
-                    .build()
-                chain.proceed(request)
-            }
+            val auth = ServerAuth(server)
+            builder = builder
+                .addInterceptor { chain -> chain.proceed(auth.authorize(chain.request())) }
+                .authenticator(auth)
         }
 
         // 老 NAS 的 TLS 版本/套件很旧，默认配置会直接握手失败
@@ -106,5 +109,59 @@ object HttpClients {
         val context = SSLContext.getInstance("TLS")
         context.init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())
         context.socketFactory
+    }
+}
+
+/**
+ * 一台服务器的 HTTP 认证：预先带 Basic（多数 NAS 直接认，省一次 401 往返），
+ * 服务端回 Digest 挑战时由 Authenticator 换 Digest 重试，并缓存挑战，
+ * 后续请求（播放 Range、列目录）直接带 Digest，不再每请求吃一次 401。
+ *
+ * 安全边界：Authorization 只发给服务器自己的 host。条目 href 解析出的
+ * 异 host 地址、重定向到第三方时绝不带凭据（旧版拦截器无条件加头，
+ * 异 host 初始请求会把账号密码送出去）。
+ */
+private class ServerAuth(private val server: ServerConfig) : Authenticator {
+
+    private val basic = Credentials.basic(server.username, server.password, Charsets.UTF_8)
+    private val challenge = AtomicReference<DigestAuth.Challenge?>(null)
+    private val cnonce = AtomicReference("")
+    private val nc = AtomicInteger(0)
+
+    private fun sameHost(request: Request): Boolean =
+        request.url.host.equals(server.host, ignoreCase = true)
+
+    private fun digestHeader(request: Request, ch: DigestAuth.Challenge, count: Int): String? {
+        val uri = request.url.encodedPath +
+            (request.url.encodedQuery?.let { "?$it" } ?: "")
+        return DigestAuth.authorization(
+            ch, server.username, server.password,
+            request.method, uri, count, cnonce.get()
+        )
+    }
+
+    /** 拦截器入口：同 host 且请求还没带认证头时才加（已有头不覆盖） */
+    fun authorize(request: Request): Request {
+        if (!sameHost(request) || request.header("Authorization") != null) return request
+        val ch = challenge.get()
+        val header = ch?.let { digestHeader(request, it, nc.incrementAndGet()) } ?: basic
+        return request.newBuilder().header("Authorization", header).build()
+    }
+
+    override fun authenticate(route: Route?, response: Response): Request? {
+        val request = response.request
+        if (!sameHost(request)) return null
+        val ch = DigestAuth.parse(response.headers("WWW-Authenticate")) ?: return null
+        // 已经带 Digest 还 401 且 nonce 没过期：多半账号密码不对，
+        // 再试只会死循环，交回上层报错。stale=true 是 nonce 过期，换新重试
+        val prior = request.header("Authorization").orEmpty()
+        if (prior.startsWith("Digest", ignoreCase = true) && !ch.stale &&
+            challenge.get()?.nonce == ch.nonce
+        ) return null
+        challenge.set(ch)
+        cnonce.set(DigestAuth.newCnonce())
+        nc.set(1)
+        val header = digestHeader(request, ch, 1) ?: return null
+        return request.newBuilder().header("Authorization", header).build()
     }
 }

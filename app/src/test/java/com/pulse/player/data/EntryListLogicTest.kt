@@ -41,12 +41,21 @@ class EntryListLogicTest {
             EntryListLogic.filterAndSort(base, "", EntryListLogic.SORT_SIZE, false, pinnedUri).map { it.name })
     }
 
-    @Test fun sortNameKeepsLegacyDirection() {
-        // 既有行为：名称方向与时间/大小相反，拆分时原样保留，修正需另行确认
+    @Test fun sortNameDirectionConsistentWithTimeAndSize() {
+        // 修正后：名称升序 A->Z、降序 Z->A，与时间/大小的升降语义一致
         val base = listOf(entry("b.mkv"), entry("A.mkv"))
         assertEquals(listOf("A.mkv", "b.mkv"),
-            EntryListLogic.filterAndSort(base, "", EntryListLogic.SORT_NAME, false, pinnedUri).map { it.name })
-        assertEquals(listOf("b.mkv", "A.mkv"),
             EntryListLogic.filterAndSort(base, "", EntryListLogic.SORT_NAME, true, pinnedUri).map { it.name })
+        assertEquals(listOf("b.mkv", "A.mkv"),
+            EntryListLogic.filterAndSort(base, "", EntryListLogic.SORT_NAME, false, pinnedUri).map { it.name })
+    }
+
+    @Test fun migratedAscendingFlipsOnlyForNameSort() {
+        // 旧版名称方向反了：当前按名称排序时翻转偏好，看到的顺序不变；
+        // 按时间/大小排序时方向本来就对，不翻
+        assertEquals(true, EntryListLogic.migratedAscending(EntryListLogic.SORT_NAME, false))
+        assertEquals(false, EntryListLogic.migratedAscending(EntryListLogic.SORT_NAME, true))
+        assertEquals(false, EntryListLogic.migratedAscending(EntryListLogic.SORT_TIME, false))
+        assertEquals(true, EntryListLogic.migratedAscending(EntryListLogic.SORT_SIZE, true))
     }
 }

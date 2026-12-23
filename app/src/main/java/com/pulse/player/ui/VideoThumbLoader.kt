@@ -10,12 +10,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
-import android.view.View
-import android.widget.ImageView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -34,9 +31,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -46,16 +44,23 @@ import java.util.concurrent.atomic.AtomicReference
  * - 网络抽帧复用 SchemeDispatchDataSource，所以 SMB / WebDAV 的认证、Range、自签名证书都和播放一致
  * - 抽帧用 ImageReader 接收画面，ExoPlayer 静音并禁用音频轨道，单线程串行避免占满硬解码器
  * - 8 秒超时保护，失败退回纯色+片名排版占位，不影响列表
- * - 480×270 适配新布局（列表 112dp / 网格 / 最近 264dp / billboard 通栏）
- * - 同 uri 多个等待者全部回调（旧版去重后只有第一个 holder 收到图）
- * - 重绑同 uri 不清图防闪烁；失败 60 秒后可重试（网络瞬时失败不永久黑名单）
+ * - 尺寸分级：列表行 320×180（[loadBitmap] large=false），网格/最近/billboard
+ *   480×270（large=true）；内存与磁盘缓存 key 都含分级，小图优先由已有大图
+ *   缩放派生，不重复抽帧；只有小图时请求大图则重新抽大图（不放大糊图）
+ * - 队列优先级：单 worker + 优先队列，大图（billboard/最近，用户第一眼看到的）
+ *   先于列表行，同级后到先出（最新滚到的可见项优先）；等待者全部取消
+ *   （条目滚出屏幕、produceState 协程取消）且任务还没开始时直接出队，
+ *   快速滑动的过期任务不再堵队列。已开始的任务照常完成并进缓存
+ * - 同 uri+分级多个等待者全部回调；失败 60 秒后可重试（网络瞬时失败不永久黑名单）
  * - 网络抽帧遇近黑帧（片头黑场）自动换到 1/3 处重抽一次
  */
 @UnstableApi
 object VideoThumbLoader {
 
-    private const val W = 480
-    private const val H = 270
+    private const val SMALL_W = 320
+    private const val SMALL_H = 180
+    private const val LARGE_W = 480
+    private const val LARGE_H = 270
     private const val DISK_MAX = 800
     private const val FAIL_RETRY_MS = 60_000L
 
@@ -64,59 +69,92 @@ object VideoThumbLoader {
     // 每张图新建一次会把队列拖慢；init() 之后才会被访问
     private val serverStore by lazy { ServerStore(app) }
     private val settingsStore by lazy { SettingsStore(app) }
-    private lateinit var main: Handler
     private lateinit var disk: File
     private lateinit var memory: LruCache<String, Bitmap>
 
-    private val worker = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "pulse-thumb").apply { isDaemon = true }
+    /** 队列任务：priority 大者先（大图 1 / 列表行 0 / 后台清理 -1），同级 seq 大者先（后到先出） */
+    private class ThumbTask(
+        val key: String?,
+        val priority: Int,
+        @Volatile var seq: Long,
+        val action: () -> Unit
+    ) : Comparable<ThumbTask> {
+        @Volatile var started: Boolean = false
+        override fun compareTo(other: ThumbTask): Int =
+            if (priority != other.priority) other.priority.compareTo(priority)
+            else other.seq.compareTo(seq)
     }
+
+    private val queue = PriorityBlockingQueue<ThumbTask>()
+    private val seqCounter = AtomicLong(0)
+    // worker 只起一个：抽帧串行，避免占满硬解码器（与旧单线程 executor 等价）
+    private val worker = Thread({
+        while (true) {
+            val task = try {
+                queue.take()
+            } catch (e: InterruptedException) {
+                continue
+            }
+            synchronized(lock) { task.started = true }
+            runCatching { task.action() }
+                .onFailure { DebugLog.log("THUMB", "缩略图任务异常", it) }
+        }
+    }, "pulse-thumb").apply { isDaemon = true; start() }
     private val playerThread = HandlerThread("pulse-thumb-player").apply { start() }
     private val playerHandler = Handler(playerThread.looper)
-    /** 失败时刻表：60 秒内不重试，过期后允许再试（NAS 瞬时拒绝/弱网） */
+    /** 失败时刻表（按 uri 不分级：失败是源的问题）：60 秒内不重试，过期后允许再试 */
     private val failedAt = java.util.Collections.synchronizedMap(mutableMapOf<String, Long>())
-    /** 在途去重 + 等待者：同一 uri 只排一个任务，完成后通知所有等待的 holder */
-    private val waiters = java.util.Collections.synchronizedMap(
-        mutableMapOf<String, MutableList<Pair<java.lang.ref.WeakReference<ImageView>, java.lang.ref.WeakReference<View>>>>()
-    )
-    /** Compose 版等待者（loadBitmap）：与 View 版共用内存/磁盘缓存、失败表与串行队列 */
-    private val bitmapWaiters = java.util.Collections.synchronizedMap(
-        mutableMapOf<String, MutableList<(Bitmap?) -> Unit>>()
-    )
+    /** lock 保护 waiters/tasks 的增删与 task.started 判定，取消出队与 worker 开跑互斥 */
+    private val lock = Any()
+    private val waiters = mutableMapOf<String, MutableList<(Bitmap?) -> Unit>>()
+    private val tasks = mutableMapOf<String, ThumbTask>()
+
+    private fun cacheKey(uri: String, large: Boolean): String =
+        uri + if (large) "#L" else "#S"
 
     @Synchronized
     fun init(context: Context) {
         if (::app.isInitialized) return
         app = context.applicationContext
-        main = Handler(Looper.getMainLooper())
         // v3: 旧缓存含 stride 错位的花屏图，换目录失效
         disk = File(app.cacheDir, "video_thumbs_v3").apply { mkdirs() }
         val kb = (Runtime.getRuntime().maxMemory() / 1024 / 6).toInt().coerceAtMost(24 * 1024)
         memory = object : LruCache<String, Bitmap>(kb) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
         }
-        // init 多在主线程 bind 时触发，listFiles+排序别占主线程
-        worker.execute { runCatching { trimDisk() } }
+        // init 多在主线程触发，listFiles+排序别占主线程；清理最低优先级排队
+        queue.offer(ThumbTask(null, -1, seqCounter.incrementAndGet()) {
+            runCatching { trimDisk() }
+        })
     }
 
-    /** 内存缓存直查：Compose 首帧同步拿到图，避免滚动回来先闪占位 */
-    fun cached(uri: String): Bitmap? =
-        if (::memory.isInitialized) memory.get(uri) else null
+    /** 内存缓存直查（指定分级）：Compose 首帧同步拿到图，避免滚动回来先闪占位 */
+    fun cached(uri: String, large: Boolean = false): Bitmap? =
+        if (::memory.isInitialized) memory.get(cacheKey(uri, large)) else null
 
     /**
-     * Compose 版取图（produceState 消费）：与 bind() 同一套缓存/去重/失败重试/
-     * 串行抽帧队列，只是结果以 Bitmap 回调而不是塞进 ImageView。
-     * 目录/虚拟文件夹直接返回 null 显示占位。
+     * Compose 版取图（produceState 消费）：缓存/去重/失败重试/串行抽帧队列，
+     * 结果以 Bitmap 回调。目录/虚拟文件夹直接返回 null 显示占位。
+     * 调用协程取消（条目离开组合）时自动摘掉等待者；该任务再无等待者且
+     * 尚未开始则出队取消，已开始则跑完进缓存（下次滚回来直接命中）。
      */
     suspend fun loadBitmap(
         context: Context,
         uri: String,
         serverId: String?,
-        isDirectory: Boolean
+        isDirectory: Boolean,
+        large: Boolean = false
     ): Bitmap? {
         init(context)
         if (isDirectory || uri.startsWith("pulse-folder://")) return null
-        memory.get(uri)?.let { return it }
+        val key = cacheKey(uri, large)
+        memory.get(key)?.let { return it }
+        // 小图可由内存里的大图缩放派生，省一次抽帧/读盘
+        if (!large) memory.get(cacheKey(uri, true))?.let { big ->
+            val small = downscale(big, SMALL_W, SMALL_H)
+            memory.put(key, small)
+            return small
+        }
         val failedTime = failedAt[uri]
         if (failedTime != null && System.currentTimeMillis() - failedTime < FAIL_RETRY_MS) {
             return null
@@ -125,129 +163,88 @@ object VideoThumbLoader {
             val resume: (Bitmap?) -> Unit = { bmp ->
                 if (cont.isActive) cont.resumeWith(Result.success(bmp))
             }
-            synchronized(bitmapWaiters) {
-                val list = bitmapWaiters[uri]
+            synchronized(lock) {
+                val list = waiters[key]
                 if (list != null) {
                     list.add(resume)
-                    return@suspendCancellableCoroutine
-                }
-                bitmapWaiters[uri] = mutableListOf(resume)
-            }
-            worker.execute {
-                try {
-                    var generated = false
-                    val bitmap = memory.get(uri) ?: readDisk(uri)
-                        ?: generate(uri, serverId)?.also { generated = true }
-                    val targets = synchronized(bitmapWaiters) {
-                        bitmapWaiters.remove(uri)
-                    }.orEmpty()
-                    if (bitmap != null) {
-                        memory.put(uri, bitmap)
-                        failedAt.remove(uri)
-                        if (generated) writeDisk(uri, bitmap)
-                    } else {
-                        synchronized(failedAt) {
-                            if (failedAt.size >= 512) failedAt.clear()
-                            failedAt[uri] = System.currentTimeMillis()
-                        }
-                    }
-                    targets.forEach { it(bitmap) }
-                } catch (t: Throwable) {
-                    DebugLog.log("THUMB", "缩略图生成失败，退回占位", t)
-                    val targets = synchronized(bitmapWaiters) {
-                        bitmapWaiters.remove(uri)
-                    }.orEmpty()
-                    synchronized(failedAt) { failedAt[uri] = System.currentTimeMillis() }
-                    targets.forEach { it(null) }
-                }
-            }
-        }
-    }
-
-    /** 给列表 / 网格 / 最近播放 / billboard 绑定缩略图；目录项传 isDirectory = true 直接显示占位 */
-    fun bind(
-        thumb: ImageView,
-        icon: View,
-        uri: String,
-        serverId: String?,
-        isDirectory: Boolean
-    ) {
-        init(thumb.context)
-        val sameUri = thumb.tag == uri
-        thumb.tag = uri
-        if (isDirectory || uri.startsWith("pulse-folder://")) {
-            thumb.setImageBitmap(null)
-            thumb.visibility = View.GONE
-            icon.visibility = View.VISIBLE
-            return
-        }
-        // 同 uri 且图已在显示：直接返回，不清图不重排队，滚动重绑不闪
-        if (sameUri && thumb.drawable != null && thumb.visibility == View.VISIBLE) return
-        memory.get(uri)?.let {
-            show(thumb, icon, uri, it)
-            return
-        }
-        // 防闪烁：同 uri 重绑且已有图时不清图，等新结果直接替换
-        if (!(sameUri && thumb.drawable != null && thumb.visibility == View.VISIBLE)) {
-            thumb.setImageBitmap(null)
-            thumb.visibility = View.GONE
-            icon.visibility = View.VISIBLE
-        }
-        val failedTime = failedAt[uri]
-        if (failedTime != null && System.currentTimeMillis() - failedTime < FAIL_RETRY_MS) return
-
-        synchronized(waiters) {
-            val list = waiters[uri]
-            if (list != null) {
-                list.add(java.lang.ref.WeakReference(thumb) to java.lang.ref.WeakReference(icon))
-                return
-            }
-            waiters[uri] = mutableListOf(
-                java.lang.ref.WeakReference(thumb) to java.lang.ref.WeakReference(icon)
-            )
-        }
-
-        worker.execute {
-            try {
-                // 磁盘命中不回写：旧版每次内存未命中都重新 JPEG 压缩写盘，
-                // 缓存的意义就是只生成一次（Coil/Glide 磁盘缓存同理）
-                var generated = false
-                val bitmap = memory.get(uri) ?: readDisk(uri)
-                    ?: generate(uri, serverId)?.also { generated = true }
-                val targets = synchronized(waiters) { waiters.remove(uri) }.orEmpty()
-                if (bitmap != null) {
-                    memory.put(uri, bitmap)
-                    failedAt.remove(uri)
-                    if (generated) writeDisk(uri, bitmap)
-                    main.post {
-                        targets.forEach { (tRef, iRef) ->
-                            val tv = tRef.get(); val iv = iRef.get()
-                            if (tv != null && iv != null) show(tv, iv, uri, bitmap)
+                    // 又有可见条目在等它：提到同级队首，别让它排在过期任务后面
+                    tasks[key]?.let { task ->
+                        if (!task.started && queue.remove(task)) {
+                            task.seq = seqCounter.incrementAndGet()
+                            queue.offer(task)
                         }
                     }
                 } else {
-                    synchronized(failedAt) {
-                        if (failedAt.size >= 512) failedAt.clear()
-                        failedAt[uri] = System.currentTimeMillis()
+                    waiters[key] = mutableListOf(resume)
+                    val task = ThumbTask(
+                        key, if (large) 1 else 0, seqCounter.incrementAndGet()
+                    ) { process(uri, serverId, large, key) }
+                    tasks[key] = task
+                    queue.offer(task)
+                }
+            }
+            cont.invokeOnCancellation {
+                synchronized(lock) {
+                    val list = waiters[key] ?: return@synchronized
+                    list.remove(resume)
+                    if (list.isEmpty()) {
+                        val task = tasks[key]
+                        // 还没开始且没人等了：出队取消，快速滑动不堵队列；
+                        // 已开始的不动，跑完进缓存
+                        if (task != null && !task.started && queue.remove(task)) {
+                            waiters.remove(key)
+                            tasks.remove(key)
+                        }
                     }
                 }
-            } catch (t: Throwable) {
-                // OOM 是 Error 不是 Exception：不接住会直接杀进程且无日志
-                DebugLog.log("THUMB", "缩略图生成失败，退回占位", t)
-                synchronized(waiters) { waiters.remove(uri) }
-                synchronized(failedAt) { failedAt[uri] = System.currentTimeMillis() }
             }
         }
     }
 
-    private fun show(thumb: ImageView, icon: View, uri: String, bitmap: Bitmap) {
-        if (thumb.tag != uri || bitmap.isRecycled) return
-        thumb.setImageBitmap(bitmap)
-        thumb.visibility = View.VISIBLE
-        icon.visibility = View.GONE
+    /** worker 线程执行：查缓存→抽帧→写缓存→通知全部等待者 */
+    private fun process(uri: String, serverId: String?, large: Boolean, key: String) {
+        try {
+            var generated = false
+            val w = if (large) LARGE_W else SMALL_W
+            val h = if (large) LARGE_H else SMALL_H
+            val bitmap = memory.get(key)
+                ?: readDisk(uri, large)
+                // 小图先看大图磁盘缓存缩放派生，避免重复抽帧
+                ?: if (!large) readDisk(uri, true)?.let { downscale(it, w, h) } else null
+                ?: generate(uri, serverId, w, h)?.also { generated = true }
+            val targets = synchronized(lock) {
+                tasks.remove(key)
+                waiters.remove(key)
+            }.orEmpty()
+            if (bitmap != null) {
+                memory.put(key, bitmap)
+                failedAt.remove(uri)
+                // 磁盘命中/派生不回写：缓存的意义就是只生成一次
+                if (generated) writeDisk(uri, large, bitmap)
+            } else {
+                synchronized(failedAt) {
+                    if (failedAt.size >= 512) failedAt.clear()
+                    failedAt[uri] = System.currentTimeMillis()
+                }
+            }
+            targets.forEach { it(bitmap) }
+        } catch (t: Throwable) {
+            // OOM 是 Error 不是 Exception：不接住会直接杀进程且无日志
+            DebugLog.log("THUMB", "缩略图生成失败，退回占位", t)
+            val targets = synchronized(lock) {
+                tasks.remove(key)
+                waiters.remove(key)
+            }.orEmpty()
+            synchronized(failedAt) { failedAt[uri] = System.currentTimeMillis() }
+            targets.forEach { it(null) }
+        }
     }
 
-    private fun generate(uri: String, serverId: String?): Bitmap? {
+    private fun downscale(src: Bitmap, w: Int, h: Int): Bitmap =
+        if (src.width <= w && src.height <= h) src
+        else Bitmap.createScaledBitmap(src, w, h, true)
+
+    private fun generate(uri: String, serverId: String?, w: Int, h: Int): Bitmap? {
         // 曾在抽帧时崩过进程的文件永久跳过，断崩溃环（打开就崩多半是它）
         if (DebugLog.isThumbBlacklisted(uri)) return null
         val isLocal = uri.startsWith("content://") || uri.startsWith("file://")
@@ -261,9 +258,9 @@ object VideoThumbLoader {
         DebugLog.markNativeStage(if (isLocal) "local-thumb" else "remote-thumb", uri)
         return try {
             runCatching {
-                if (isLocal) localFrame(uri) else {
+                if (isLocal) localFrame(uri, w, h) else {
                     val allowNetwork = settingsStore.networkThumbnails
-                    if (allowNetwork) remoteFrame(uri, serverId) else null
+                    if (allowNetwork) remoteFrame(uri, serverId, w, h) else null
                 }
             }.onFailure { DebugLog.log("THUMB", "抽帧异常，退回占位", it) }.getOrNull()
         } finally {
@@ -278,14 +275,14 @@ object VideoThumbLoader {
      * 启动时 billboard+最近播放连抽正是「打开就崩」的头号嫌疑。
      * 系统取不到就占位，宁缺毋崩。
      */
-    private fun localFrame(uri: String): Bitmap? {
+    private fun localFrame(uri: String, w: Int, h: Int): Bitmap? {
         val parsed = Uri.parse(uri)
         // content:// 看不到扩展名，按 MIME 判高危容器（FLV/RMVB/WMV 等不抽）
         val mime = runCatching { app.contentResolver.getType(parsed) }.getOrNull()
         if (ThumbLogic.isRiskyThumbFormat(mime)) return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             return runCatching {
-                app.contentResolver.loadThumbnail(parsed, Size(W, H), null)
+                app.contentResolver.loadThumbnail(parsed, Size(w, h), null)
             }.getOrNull()
         }
         @Suppress("DEPRECATION")
@@ -301,11 +298,11 @@ object VideoThumbLoader {
      * 网络视频抽帧。所有 ExoPlayer 操作都在 playerHandler 这一个 Looper 上执行，
      * worker 线程只负责等结果，避免跨线程调用播放器。
      */
-    private fun remoteFrame(uri: String, serverId: String?): Bitmap? {
+    private fun remoteFrame(uri: String, serverId: String?, w: Int, h: Int): Bitmap? {
         val result = AtomicReference<Bitmap?>(null)
         val latch = CountDownLatch(1)
         playerHandler.post {
-            val reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             val released = AtomicBoolean(false)
             var exo: ExoPlayer? = null
             val cleanup = {
@@ -347,7 +344,7 @@ object VideoThumbLoader {
                     if (latch.count > 0) {
                         val image = runCatching { r.acquireLatestImage() }.getOrNull()
                         if (image != null) {
-                            val bmp = runCatching { toBitmap(image) }
+                            val bmp = runCatching { toBitmap(image, w, h) }
                                 .onFailure { DebugLog.log("THUMB", "网络帧解包失败", it) }
                                 .getOrNull()
                             image.close()
@@ -420,10 +417,10 @@ object VideoThumbLoader {
 
     /**
      * ImageReader 输出 RGBA_8888。用 image 实际宽高/cropRect/rowStride 解包：
-     * 解码器出帧尺寸未必等于请求尺寸，按固定 480 宽顺序读会逐行错位花屏。
-     * 解包后居中裁剪到 16:9 再缩到 480×270。
+     * 解码器出帧尺寸未必等于请求尺寸，按固定请求宽顺序读会逐行错位花屏。
+     * 解包后居中裁剪到 16:9 再缩到目标分级尺寸。
      */
-    private fun toBitmap(image: Image): Bitmap? {
+    private fun toBitmap(image: Image, w: Int, h: Int): Bitmap? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer.duplicate()
         buffer.rewind()
@@ -440,24 +437,35 @@ object VideoThumbLoader {
         val frame = Bitmap.createBitmap(
             sampled.pixels, sampled.width, sampled.height, Bitmap.Config.ARGB_8888
         )
-        if (sampled.width == W && sampled.height == H) return frame
-        val c = ThumbLogic.centerCrop(sampled.width, sampled.height, W, H)
+        if (sampled.width == w && sampled.height == h) return frame
+        val c = ThumbLogic.centerCrop(sampled.width, sampled.height, w, h)
         val cropped = Bitmap.createBitmap(frame, c[0], c[1], c[2], c[3])
-        val scaled = Bitmap.createScaledBitmap(cropped, W, H, true)
+        val scaled = Bitmap.createScaledBitmap(cropped, w, h, true)
         if (cropped !== frame) frame.recycle()
         if (scaled !== cropped) cropped.recycle()
         return scaled
     }
 
-    private fun fileOf(uri: String): File = File(disk, key(uri) + ".jpg")
+    /** 磁盘文件按 uri+分级命名；旧版无分级文件视为大图，继续复用不失效 */
+    private fun fileOf(uri: String, large: Boolean): File =
+        File(disk, key(cacheKey(uri, large)) + ".jpg")
 
-    private fun readDisk(uri: String): Bitmap? = runCatching {
-        val f = fileOf(uri)
+    private fun legacyFileOf(uri: String): File = File(disk, key(uri) + ".jpg")
+
+    private fun readDisk(uri: String, large: Boolean): Bitmap? {
+        val tier = decodeDisk(fileOf(uri, large), large)
+        if (tier != null || !large) return tier
+        return decodeDisk(legacyFileOf(uri), large)
+    }
+
+    private fun decodeDisk(f: File, large: Boolean): Bitmap? = runCatching {
         if (!f.isFile) null else {
+            val w = if (large) LARGE_W else SMALL_W
+            val h = if (large) LARGE_H else SMALL_H
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(f.absolutePath, bounds)
             var sample = 1
-            while (bounds.outWidth / sample > W * 2 || bounds.outHeight / sample > H * 2) {
+            while (bounds.outWidth / sample > w * 2 || bounds.outHeight / sample > h * 2) {
                 sample *= 2
             }
             BitmapFactory.decodeFile(
@@ -467,8 +475,8 @@ object VideoThumbLoader {
         }
     }.getOrNull()
 
-    private fun writeDisk(uri: String, bitmap: Bitmap) = runCatching {
-        FileOutputStream(fileOf(uri)).use { out ->
+    private fun writeDisk(uri: String, large: Boolean, bitmap: Bitmap) = runCatching {
+        FileOutputStream(fileOf(uri, large)).use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
         }
         Unit

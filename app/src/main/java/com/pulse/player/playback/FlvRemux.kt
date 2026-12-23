@@ -8,7 +8,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -346,7 +345,11 @@ class FlvRemuxEngine(
         val video = ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
             .createMediaSource(MediaItem.fromUri(uri))
         if (subtitle == null) return video
-        val subSource = SingleSampleMediaSource.Factory(DefaultDataSource.Factory(appContext))
+        // 字幕源与主媒体同走 SchemeDispatch：WebDAV 认证 / SMB 字幕才能打开，
+        // 裸 DefaultDataSource 只开得了本地 content 字幕，网络字幕会静默失败
+        val subSource = SingleSampleMediaSource.Factory(
+            SchemeDispatchDataSource.factory(appContext, server)
+        )
             .setTreatLoadErrorsAsEndOfStream(true)
             .createMediaSource(subtitle, C.TIME_UNSET)
         return MergingMediaSource(video, subSource)

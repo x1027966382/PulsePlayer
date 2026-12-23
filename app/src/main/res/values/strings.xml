@@ -4,6 +4,7 @@
     <string name="brand">PULSEPLAYER</string>
     <string name="tab_local">本地视频</string>
     <string name="tab_network">网络存储</string>
+    <string name="tab_favorites">收藏</string>
     <string name="add_server">添加服务器</string>
     <string name="debug_log">调试日志</string>
     <string name="empty_local">本机没有找到视频\n把视频文件放进存储后重新打开</string>
@@ -29,20 +30,21 @@
 
     <!-- 设置 -->
     <string name="settings">设置</string>
-    <string name="settings_subtitle">播放 · 手势 · 外观 · 数据</string>
+    <string name="settings_subtitle">播放 · 网络 · 手势 · 数据</string>
     <string name="cd_settings">设置</string>
-    <string name="section_appearance">外观</string>
-    <string name="setting_theme">主题</string>
     <string name="section_playback">播放</string>
     <string name="setting_default_speed">默认倍速</string>
     <string name="setting_seek_step">双击快进步长</string>
+    <string name="setting_skip_intro">跳片头秒数</string>
+    <string name="setting_subtitle_delay">字幕延迟</string>
+    <string name="setting_subtitle_font">字幕字号</string>
     <string name="setting_resume">记住播放进度，下次接着看</string>
     <string name="setting_keep_on">播放时保持屏幕常亮</string>
     <string name="setting_auto_finish">播完自动退出播放页</string>
     <string name="setting_auto_next">播完自动播放下一个视频</string>
-    <string name="setting_flv_remux">FLV 播放转码兼容（推荐）</string>
-    <string name="setting_flv_low_data">远程省流索引（流量/远程 NAS 建议开）</string>
-    <string name="setting_flv_seek_fix">FLV 索引补扫（原生模式下生效）</string>
+    <string name="setting_flv_remux">FLV 转码兼容</string>
+    <string name="setting_flv_low_data">远程省流索引</string>
+    <string name="setting_flv_seek_fix">FLV 索引补扫</string>
     <string name="setting_network_thumbs">网络视频生成缩略图</string>
     <string name="remux_index_retry">时间轴解析失败，已保留播放；拖动进度条会重试</string>
     <string name="seek_mode_remux">转码</string>
@@ -69,9 +71,10 @@
     <string name="setting_gesture">竖滑调亮度 / 音量</string>
     <string name="setting_double_tap">双击左右快进 / 快退</string>
     <string name="setting_long_press">长按画面 2 倍速</string>
-    <string name="section_data">数据</string>
+    <string name="section_network">网络与缓冲</string>
+    <string name="section_flv">FLV 兼容</string>
+    <string name="section_data_about">数据与关于</string>
     <string name="setting_clear_history">清除播放记录</string>
-    <string name="section_about">关于</string>
     <string name="setting_check_update">检查更新</string>
     <string name="setting_auto_update">自动检查更新</string>
     <string name="settings_footer">声影 · 本地与 NAS 视频播放器</string>
@@ -86,7 +89,7 @@
     <string name="sort_size">按大小</string>
     <string name="sort_descending">降序</string>
     <string name="sort_apply">确定</string>
-    <string name="continue_hint">上回看到 %1$s</string>
+    <string name="continue_playing">继续播放</string>
     <string name="setting_default_resize">默认画面比例</string>
     <string name="setting_volume_boost">音量增强（+6dB）</string>
     <string name="setting_skip_silence">跳过静音段</string>
@@ -110,6 +113,8 @@
     <string name="audio_other_short">外接</string>
     <string name="audio_output_toast">音频输出：%1$s</string>
     <string name="cd_fullscreen">全屏</string>
+    <string name="cd_rotate">横竖屏切换</string>
+    <string name="more_title">更多</string>
     <string name="cd_audio">查看音频输出</string>
     <string name="cd_prev">上一个视频</string>
     <string name="cd_next">下一个视频</string>
@@ -148,7 +153,6 @@
     <string name="ab_off">AB 循环已关</string>
     <string name="ab_a_set">A 点 %1$s</string>
     <string name="ab_b_set">B 点 %1$s</string>
-    <string name="ab_quick_hint">先拖动进度条，再点进度条上的「设 A 点 / 设 B 点」</string>
 
     <!-- 投屏 -->
     <string name="cast">投屏</string>

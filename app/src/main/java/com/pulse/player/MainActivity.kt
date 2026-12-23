@@ -68,9 +68,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.heightIn
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -83,6 +86,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.pulse.player.data.DebugLog
 import com.pulse.player.data.EntryListLogic
+import com.pulse.player.data.FavoriteItem
 import com.pulse.player.data.LocalVideoRepository
 import com.pulse.player.data.MediaEntry
 import com.pulse.player.data.PlaybackStore
@@ -94,12 +98,11 @@ import com.pulse.player.data.SettingsStore
 import com.pulse.player.data.UpdateChecker
 import com.pulse.player.net.SmbClient
 import com.pulse.player.net.WebDavClient
+import com.pulse.player.player.MpvPlayerActivity
 import com.pulse.player.player.PlayerActivity
-import com.pulse.player.ui.DebugLogDialog
 import com.pulse.player.ui.HeroCollapseLogic
 import com.pulse.player.ui.UpdateDialog
 import com.pulse.player.ui.copyTextToClipboard
-import com.pulse.player.ui.home.ContinueBillboard
 import com.pulse.player.ui.home.EntryGridCell
 import com.pulse.player.ui.home.EntryRow
 import com.pulse.player.ui.home.RecentCard
@@ -107,13 +110,15 @@ import com.pulse.player.ui.home.ServerDialog
 import com.pulse.player.ui.home.ServerRow
 import com.pulse.player.ui.theme.PulseColors
 import com.pulse.player.ui.theme.PulseTheme
-import com.pulse.player.util.TextFormat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * 首页（Compose 版）：折叠 hero（billboard 继续播放 + 最近播放横排）+
- * 本地/网络标签 + 搜索/排序/网格 + 编号列表。
+ * 首页（Compose 版）：折叠 hero（继续播放/最近播放合并横排卡，第一条即
+ * 继续播放）+ 本地/网络标签 + 搜索/排序状态/网格 + 列表（文件夹矮行）。
  *
  * 业务逻辑与旧 View 版逐项对应（浏览栈、搜索防抖、排序持久化、404 路径
  * 自愈、权限、崩溃提示、静默检查更新），只是状态改 mutableState 驱动重组。
@@ -145,22 +150,26 @@ class MainActivity : AppCompatActivity() {
     private var gridMode by mutableStateOf(false)
     private var emptyText by mutableStateOf("")
     private var progressVisible by mutableStateOf(false)
-    private var heroStat by mutableStateOf("正在扫描本机视频…")
-    private var themeAtCreate = 0
 
-    /** 继续播放的目标（最近一条没看完的记录）与最近播放横排 */
+    /** 继续播放的目标（最近一条没看完的记录，横排里排第一）与最近播放横排 */
     private var continueTarget by mutableStateOf<RecentItem?>(null)
     private var recents by mutableStateOf<List<RecentItem>>(emptyList())
     private var showRecent by mutableStateOf(false)
-    private var showContinue by mutableStateOf(false)
 
     /** 本机全部视频（带 folder），以及当前在看的本地文件夹；null = 文件夹总览 */
     private var localVideos: List<MediaEntry> = emptyList()
     private var localFolder by mutableStateOf<String?>(null)
     private var localLoaded = false
 
-    /** false = 本地视频，true = 网络存储 */
+    /** false = 本地视频，true = 网络存储；favoritesTab 为真时显示收藏（优先） */
     private var networkTab by mutableStateOf(false)
+    private var favoritesTab by mutableStateOf(false)
+
+    /** 收藏 / 已看标记（列表行星/勾），onResume 与切换标记后刷新 */
+    private var favoriteUris by mutableStateOf<Set<String>>(emptySet())
+    private var watchedUris by mutableStateOf<Set<String>>(emptySet())
+    /** 收藏页每条的服务器（收藏可来自不同服务器，播放列表逐条带） */
+    private var favoriteServerByUri: Map<String, String> = emptyMap()
 
     /** 浏览栈：第一项是服务器根，后面每进一级目录压一项 */
     private val crumbs = mutableStateListOf<Crumb>()
@@ -175,7 +184,7 @@ class MainActivity : AppCompatActivity() {
     private var collapsePx by mutableFloatStateOf(0f)
     private var heroHeightPx by mutableFloatStateOf(0f)
     private val heroMaxCollapse: Float
-        get() = if (showRecent || showContinue) heroHeightPx else 0f
+        get() = if (showRecent) heroHeightPx else 0f
 
     /** 切标签/进出目录时回到顶部并展开 hero，避免旧滚动位置串到新列表 */
     private var resetScrollCounter by mutableIntStateOf(0)
@@ -191,11 +200,12 @@ class MainActivity : AppCompatActivity() {
     private var serverDialogExisting by mutableStateOf<ServerConfig?>(null)
     private var serverMenuTarget by mutableStateOf<ServerConfig?>(null)
     private var recentMenuTarget by mutableStateOf<RecentItem?>(null)
+    private var entryMenuTarget by mutableStateOf<MediaEntry?>(null)
+    private var entryInfoTarget by mutableStateOf<MediaEntry?>(null)
     private var deleteTarget by mutableStateOf<ServerConfig?>(null)
     private var connectError by mutableStateOf<String?>(null)
     private var pathFixOffer by mutableStateOf<PathFixOffer?>(null)
     private var testResult by mutableStateOf<TestResult?>(null)
-    private var showDebugLog by mutableStateOf(false)
     private var crashNotice by mutableStateOf<String?>(null)
 
     private data class PathFixOffer(
@@ -219,7 +229,6 @@ class MainActivity : AppCompatActivity() {
         serverStore = ServerStore(this)
         settings = SettingsStore(this)
         playbackStore = PlaybackStore(this)
-        themeAtCreate = settings.themeMode
         gridMode = settings.gridView
         sortMode = settings.sortMode
         sortAscending = settings.sortAscending
@@ -247,13 +256,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 设置里可能改了主题，重建一次让配色即时生效
-        if (themeAtCreate != SettingsStore(this).themeMode) {
-            settings.applyTheme()
-            recreate()
-            return
-        }
+        refreshMarks()
+        if (favoritesTab) loadFavoriteEntries()
         refreshRecents()
+    }
+
+    private fun refreshMarks() {
+        favoriteUris = playbackStore.favoriteUris()
+        watchedUris = playbackStore.watchedUris()
     }
 
     /**
@@ -306,8 +316,9 @@ class MainActivity : AppCompatActivity() {
                 runCatching { gridState.scrollToItem(0) }
             }
         }
-        BackHandler(enabled = currentServer != null || localFolder != null) {
+        BackHandler(enabled = favoritesTab || currentServer != null || localFolder != null) {
             when {
+                favoritesTab -> selectTab(false)
                 currentServer != null && !showingServerList && crumbs.size > 1 -> navigateUp()
                 currentServer != null -> showServerList()
                 localFolder != null -> navigateUp()
@@ -370,7 +381,9 @@ class MainActivity : AppCompatActivity() {
             if (!(networkTab && showingServerList)) {
                 SearchBar()
             }
-            if ((!networkTab && localFolder != null) || (currentServer != null && !showingServerList)) {
+            if (!favoritesTab &&
+                ((!networkTab && localFolder != null) || (currentServer != null && !showingServerList))
+            ) {
                 PathBar()
             }
             Box(modifier = Modifier.weight(1f)) {
@@ -394,51 +407,43 @@ class MainActivity : AppCompatActivity() {
         ) { value, _ -> collapsePx = value }
     }
 
+    /** 顶栏一行：品牌+标题同行，右侧只留设置（网络根另有加服务器）；调试日志已移入设置页 */
     @Composable
     private fun Header() {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 20.dp, top = 18.dp, end = 12.dp)
+            modifier = Modifier.padding(start = 20.dp, top = 14.dp, end = 8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.brand),
-                    color = PulseColors.TextSecondary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 2.8.sp,
-                )
-                Text(
-                    text = stringResource(R.string.app_name),
-                    color = PulseColors.TextPrimary,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
+            Text(
+                text = stringResource(R.string.app_name),
+                color = PulseColors.TextPrimary,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = stringResource(R.string.brand),
+                color = PulseColors.TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 2.8.sp,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 10.dp, top = 4.dp),
+            )
             if (networkTab && showingServerList) {
                 HeaderIcon(R.drawable.ic_add, R.string.add_server, PulseColors.TextPrimary) {
                     openServerDialog(null)
                 }
             }
-            HeaderIcon(R.drawable.ic_debug, R.string.debug_log, PulseColors.TextSecondary) {
-                showDebugLog = true
-            }
             HeaderIcon(R.drawable.ic_settings, R.string.cd_settings, PulseColors.TextPrimary) {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }
         }
-        Text(
-            text = heroStat,
-            color = PulseColors.TextSecondary,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(start = 20.dp, top = 4.dp, end = 20.dp),
-        )
     }
 
     @Composable
     private fun HeaderIcon(iconRes: Int, cdRes: Int, tint: androidx.compose.ui.graphics.Color, onClick: () -> Unit) {
-        IconButton(onClick = onClick, modifier = Modifier.size(42.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
             Image(
                 painter = painterResource(iconRes),
                 contentDescription = stringResource(cdRes),
@@ -454,7 +459,7 @@ class MainActivity : AppCompatActivity() {
      */
     @Composable
     private fun Hero() {
-        if (!showRecent && !showContinue) return
+        if (!showRecent) return
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -485,37 +490,36 @@ class MainActivity : AppCompatActivity() {
                     }
                     .graphicsLayer { translationY = -collapsePx }
             ) {
-                if (showContinue) {
-                    continueTarget?.let { target ->
-                        Spacer(modifier = Modifier.height(18.dp))
-                        ContinueBillboard(
-                            item = target,
-                            label = getString(
-                                R.string.continue_hint,
-                                TextFormat.formatClockPadded(target.position)
-                            ),
-                            onClick = { onRecentClick(target) },
+                if (showRecent) {
+                    // 继续播放与最近播放合并：没看完的排第一条，不再单独占一屏 billboard
+                    val ordered = continueTarget?.let { target ->
+                        listOf(target) + recents.filterNot { it.uri == target.uri }
+                    } ?: recents
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.continue_playing),
+                            color = PulseColors.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "最近 ${ordered.size} 条",
+                            color = PulseColors.TextSecondary,
+                            fontSize = 11.sp,
                         )
                     }
-                }
-                if (showRecent) {
-                    Text(
-                        text = stringResource(R.string.recent_played),
-                        color = PulseColors.TextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 2.sp,
-                        modifier = Modifier.padding(start = 20.dp, top = 18.dp),
-                    )
                     LazyRow(
                         contentPadding = PaddingValues(start = 20.dp, end = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 12.dp)
-                            .height(172.dp)
                     ) {
-                        items(recents, key = { it.uri }) { item ->
+                        items(ordered, key = { it.uri }, contentType = { "recent" }) { item ->
                             RecentCard(
                                 item = item,
                                 onClick = { onRecentClick(item) },
@@ -530,13 +534,17 @@ class MainActivity : AppCompatActivity() {
 
     @Composable
     private fun TabBar() {
-        Row(modifier = Modifier.padding(start = 20.dp, top = 16.dp, end = 20.dp)) {
-            TabLabel(R.string.tab_local, selected = !networkTab) {
-                if (networkTab) selectTab(false)
+        Row(modifier = Modifier.padding(start = 20.dp, top = 8.dp, end = 20.dp)) {
+            TabLabel(R.string.tab_local, selected = !networkTab && !favoritesTab) {
+                if (networkTab || favoritesTab) selectTab(false)
             }
             Spacer(modifier = Modifier.width(26.dp))
-            TabLabel(R.string.tab_network, selected = networkTab) {
-                if (!networkTab) selectTab(true)
+            TabLabel(R.string.tab_network, selected = networkTab && !favoritesTab) {
+                if (!networkTab || favoritesTab) selectTab(true)
+            }
+            Spacer(modifier = Modifier.width(26.dp))
+            TabLabel(R.string.tab_favorites, selected = favoritesTab) {
+                if (!favoritesTab) showFavorites()
             }
         }
     }
@@ -546,7 +554,7 @@ class MainActivity : AppCompatActivity() {
     private fun TabLabel(labelRes: Int, selected: Boolean, onClick: () -> Unit) {
         Box(
             modifier = Modifier
-                .height(36.dp)
+                .height(48.dp)
                 .clickable { onClick() }
                 .padding(end = 4.dp)
         ) {
@@ -580,7 +588,7 @@ class MainActivity : AppCompatActivity() {
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .weight(1f)
-                    .height(42.dp)
+                    .height(44.dp)
                     .background(PulseColors.SearchBg, RoundedCornerShape(6.dp))
                     .border(1.dp, PulseColors.Stroke, RoundedCornerShape(6.dp))
                     .padding(start = 12.dp, end = 8.dp)
@@ -618,17 +626,28 @@ class MainActivity : AppCompatActivity() {
                         .padding(start = 8.dp),
                 )
             }
-            IconButton(
-                onClick = { showSortDialog = true },
+            // 排序状态常显（「时间 ↓」），不用点开才知道当前排序
+            val sortLabel = when (sortMode) {
+                SORT_TIME -> "时间"
+                SORT_SIZE -> "大小"
+                else -> "名称"
+            } + if (sortAscending) " ↑" else " ↓"
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .padding(start = 2.dp)
-                    .size(42.dp)
+                    .heightIn(min = 48.dp)
+                    .clickable { showSortDialog = true }
+                    .semantics {
+                        contentDescription = "排序，当前$sortLabel"
+                    }
+                    .padding(horizontal = 8.dp)
             ) {
-                Image(
-                    painter = painterResource(R.drawable.ic_sort),
-                    contentDescription = stringResource(R.string.cd_sort),
-                    colorFilter = ColorFilter.tint(PulseColors.TextSecondary),
-                    modifier = Modifier.size(22.dp),
+                Text(
+                    text = sortLabel,
+                    color = PulseColors.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
                 )
             }
             IconButton(
@@ -636,7 +655,7 @@ class MainActivity : AppCompatActivity() {
                     gridMode = !gridMode
                     settings.gridView = gridMode
                 },
-                modifier = Modifier.size(42.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Image(
                     painter = painterResource(
@@ -656,7 +675,7 @@ class MainActivity : AppCompatActivity() {
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(start = 10.dp, top = 8.dp, end = 20.dp, bottom = 2.dp)
         ) {
-            IconButton(onClick = { navigateUp() }, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = { navigateUp() }, modifier = Modifier.size(48.dp)) {
                 Image(
                     painter = painterResource(R.drawable.ic_up),
                     contentDescription = stringResource(R.string.cd_back),
@@ -683,14 +702,18 @@ class MainActivity : AppCompatActivity() {
         ) {
             itemsIndexed(
                 displayedEntries,
-                key = { index, entry -> "$index-${entry.uri}" }
+                key = { _, entry -> entry.uri },
+                contentType = { _, entry -> if (entry.isDirectory) "dir" else "video" }
             ) { index, entry ->
                 EntryRow(
                     entry = entry,
-                    position = index,
-                    serverId = currentServer?.id,
+                    serverId = favoriteServerByUri[entry.uri]?.takeIf { it.isNotBlank() }
+                        ?: currentServer?.id,
                     showFolder = showFolderInSubtitle,
+                    isFavorite = entry.uri in favoriteUris,
+                    isWatched = entry.uri in watchedUris,
                     onClick = { onEntryClick(entry) },
+                    onLongClick = { entryMenuTarget = entry },
                 )
                 if (index < displayedEntries.lastIndex) {
                     HorizontalDivider(
@@ -713,13 +736,18 @@ class MainActivity : AppCompatActivity() {
         ) {
             itemsIndexed(
                 displayedEntries,
-                key = { index, entry -> "$index-${entry.uri}" }
+                key = { _, entry -> entry.uri },
+                contentType = { _, entry -> if (entry.isDirectory) "dir" else "video" }
             ) { _, entry ->
                 EntryGridCell(
                     entry = entry,
-                    serverId = currentServer?.id,
+                    serverId = favoriteServerByUri[entry.uri]?.takeIf { it.isNotBlank() }
+                        ?: currentServer?.id,
                     showFolder = showFolderInSubtitle,
+                    isFavorite = entry.uri in favoriteUris,
+                    isWatched = entry.uri in watchedUris,
                     onClick = { onEntryClick(entry) },
+                    onLongClick = { entryMenuTarget = entry },
                 )
             }
         }
@@ -732,10 +760,13 @@ class MainActivity : AppCompatActivity() {
             contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            itemsIndexed(servers, key = { _, server -> server.id }) { index, server ->
+            itemsIndexed(
+                servers,
+                key = { _, server -> server.id },
+                contentType = { _, _ -> "server" }
+            ) { index, server ->
                 ServerRow(
                     server = server,
-                    position = index,
                     onClick = { onServerClick(server) },
                     onLongClick = { serverMenuTarget = server },
                 )
@@ -848,6 +879,83 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        entryMenuTarget?.let { entry ->
+            val items = if (entry.isDirectory) {
+                listOf("打开", "复制路径")
+            } else {
+                listOf(
+                    "软解播放",
+                    if (entry.uri in favoriteUris) "取消收藏" else "收藏",
+                    if (entry.uri in watchedUris) "标记未看" else "标记已看",
+                    "信息",
+                    "复制路径"
+                )
+            }
+            MenuDialog(
+                title = entry.name,
+                items = items,
+                onDismiss = { entryMenuTarget = null },
+                showCancel = true,
+            ) { which ->
+                entryMenuTarget = null
+                when (items[which]) {
+                    "打开" -> onEntryClick(entry)
+                    "软解播放" -> playEntry(entry, softDecode = true)
+                    "收藏", "取消收藏" -> toggleFavorite(entry)
+                    "标记已看", "标记未看" -> toggleWatched(entry)
+                    "信息" -> entryInfoTarget = entry
+                    "复制路径" -> copyToClipboard(
+                        if (entry.isLocalFolder) entry.folder else entry.uri
+                    )
+                }
+            }
+        }
+
+        entryInfoTarget?.let { entry ->
+            AlertDialog(
+                onDismissRequest = { entryInfoTarget = null },
+                containerColor = PulseColors.DialogSurface,
+                title = { Text(entry.name, color = PulseColors.TextPrimary) },
+                text = {
+                    Text(
+                        buildString {
+                            append(
+                                when {
+                                    entry.isLocalFolder -> "本地文件夹 · ${entry.count} 个视频"
+                                    entry.isDirectory -> "文件夹"
+                                    else -> "视频"
+                                }
+                            )
+                            if (entry.size > 0) {
+                                append("\n大小 ${com.pulse.player.util.TextFormat.formatSize(entry.size)}")
+                            }
+                            if (entry.duration > 0) {
+                                append(
+                                    "\n时长 " +
+                                        com.pulse.player.util.TextFormat.formatDuration(entry.duration)
+                                )
+                            }
+                            if (entry.folder.isNotBlank()) append("\n目录 ${entry.folder}")
+                            currentServer?.let { append("\n服务器 ${it.name}") }
+                            if (!entry.isDirectory) {
+                                append(
+                                    "\n状态 " + listOfNotNull(
+                                        "已收藏".takeIf { entry.uri in favoriteUris },
+                                        "已看".takeIf { entry.uri in watchedUris }
+                                    ).joinToString(" · ").ifBlank { "未收藏 · 未看" }
+                                )
+                            }
+                            append("\n路径 ${if (entry.isLocalFolder) entry.folder else entry.uri}")
+                        },
+                        color = PulseColors.TextSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { entryInfoTarget = null }) { Text("知道了") }
+                },
+            )
+        }
+
         deleteTarget?.let { server ->
             AlertDialog(
                 onDismissRequest = { deleteTarget = null },
@@ -946,15 +1054,6 @@ class MainActivity : AppCompatActivity() {
                         TextButton(onClick = { testResult = null }) { Text("知道了") }
                     }
                 },
-            )
-        }
-
-        if (showDebugLog) {
-            DebugLogDialog(
-                copyToast = "已复制，可以直接粘贴给别人",
-                clearToast = "已清空",
-                textColor = PulseColors.TextPrimary,
-                onDismiss = { showDebugLog = false },
             )
         }
 
@@ -1102,24 +1201,62 @@ class MainActivity : AppCompatActivity() {
 
     /** 切换「本地 / 网络」分段 */
     private fun selectTab(network: Boolean) {
+        favoritesTab = false
+        favoriteServerByUri = emptyMap()
         networkTab = network
         resetHomeScroll()
         if (network) showNetworkRoot() else showLocal()
     }
 
-    private fun updateHeroStat(
-        localCount: Int? = null,
-        folderCount: Int? = null,
-        serverCount: Int? = null
-    ) {
-        heroStat = when {
-            localCount != null -> buildString {
-                append("本机 $localCount 个视频")
-                if ((folderCount ?: 0) > 0) append(" · $folderCount 个文件夹")
-            }
-            serverCount != null -> "$serverCount 台网络存储 · SMB / WebDAV"
-            else -> return
-        }
+    /** 收藏标签：跨本地/各服务器的收藏条目平铺，搜索/排序照常可用 */
+    private fun showFavorites() {
+        favoritesTab = true
+        networkTab = false
+        currentServer = null
+        showingServerList = true
+        crumbs.clear()
+        resetHomeScroll()
+        emptyText = "还没有收藏\n长按任意视频，选「收藏」就会出现在这里"
+        refreshMarks()
+        loadFavoriteEntries()
+        refreshRecents()
+    }
+
+    private fun loadFavoriteEntries() {
+        val favorites = playbackStore.favorites()
+        favoriteServerByUri = favorites.associate { it.uri to it.serverId.orEmpty() }
+        submitEntries(favorites.map {
+            MediaEntry(
+                name = it.title,
+                uri = it.uri,
+                isDirectory = false,
+                size = it.size,
+                duration = it.duration
+            )
+        })
+    }
+
+    private fun toggleFavorite(entry: MediaEntry) {
+        val nowFavorite = playbackStore.toggleFavorite(
+            FavoriteItem(
+                uri = entry.uri,
+                title = entry.name,
+                serverId = favoriteServerByUri[entry.uri]?.takeIf { it.isNotBlank() }
+                    ?: currentServer?.id,
+                size = entry.size,
+                duration = entry.duration
+            )
+        )
+        refreshMarks()
+        if (favoritesTab) loadFavoriteEntries()
+        toast(if (nowFavorite) "已收藏" else "已取消收藏")
+    }
+
+    private fun toggleWatched(entry: MediaEntry) {
+        val nowWatched = entry.uri !in watchedUris
+        playbackStore.setWatched(entry.uri, nowWatched)
+        refreshMarks()
+        toast(if (nowWatched) "已标记已看" else "已标记未看")
     }
 
     /** 把一份完整数据交给列表：先过滤再排序，然后统一处理空状态 */
@@ -1128,20 +1265,35 @@ class MainActivity : AppCompatActivity() {
         applyEntries()
     }
 
+    /** 搜索/排序计算任务：新请求取消旧的，防旧结果覆盖新结果（竞态） */
+    private var applyJob: Job? = null
+
     private fun applyEntries() {
         // 本地文件夹总览里搜索时，跨所有文件夹搜视频，比只过滤文件夹名有用
-        val localRootSearch = currentServer == null && localFolder == null && query.isNotBlank()
+        val localRootSearch = !favoritesTab && currentServer == null &&
+            localFolder == null && query.isNotBlank()
         val base = if (localRootSearch) localVideos else sourceEntries
         // 「全部视频」和跨文件夹搜索结果里，副标题带上所属文件夹
-        showFolderInSubtitle = localRootSearch ||
-            (currentServer == null && localFolder == FOLDER_ALL)
-        displayedEntries = EntryListLogic.filterAndSort(
-            base = base,
-            query = query,
-            sortMode = sortMode,
-            ascending = sortAscending,
-            pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
-        )
+        showFolderInSubtitle = !favoritesTab && (localRootSearch ||
+            (currentServer == null && localFolder == FOLDER_ALL))
+        // 快照入参：后台计算期间 query/排序再变，由新任务接管，本任务取消
+        val q = query
+        val mode = sortMode
+        val asc = sortAscending
+        applyJob?.cancel()
+        // 大库 filter+sort 放后台线程，不卡主线程滚动/输入
+        applyJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                EntryListLogic.filterAndSort(
+                    base = base,
+                    query = q,
+                    sortMode = mode,
+                    ascending = asc,
+                    pinnedUri = MediaEntry.LOCAL_FOLDER_PREFIX + FOLDER_ALL
+                )
+            }
+            displayedEntries = result
+        }
     }
 
     // ------------------------------------------------------------ 最近播放
@@ -1149,7 +1301,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshRecents() {
         val items = playbackStore.recents()
         // 本地根与网络根都显示最近播放；进本地文件夹/服务器目录才隐藏
-        val show = HeroCollapseLogic.shouldShowRecent(
+        val show = !favoritesTab && HeroCollapseLogic.shouldShowRecent(
             hasItems = items.isNotEmpty(),
             inLocalFolder = localFolder != null,
             inRemoteDirectory = crumbs.isNotEmpty()
@@ -1157,16 +1309,14 @@ class MainActivity : AppCompatActivity() {
         showRecent = show
         if (show) recents = items.take(8)
         refreshContinueRow(if (show) items else emptyList())
-        if (!show && !showContinue) collapsePx = 0f
+        if (!show) collapsePx = 0f
     }
 
-    /** Hero 卡「继续播放」：最近一条没看完的（>30s 且离结尾 >30s） */
+    /** 横排第一条「继续播放」：最近一条没看完的（>30s 且离结尾 >30s） */
     private fun refreshContinueRow(candidates: List<RecentItem>) {
-        val target = candidates.firstOrNull {
+        continueTarget = candidates.firstOrNull {
             it.position > 30_000L && (it.duration <= 0 || it.position < it.duration - 30_000L)
         }
-        continueTarget = target
-        showContinue = target != null
     }
 
     private fun onRecentClick(item: RecentItem) {
@@ -1221,7 +1371,6 @@ class MainActivity : AppCompatActivity() {
                 .getOrDefault(emptyList())
             progressVisible = false
             localVideos = videos
-            updateHeroStat(localCount = videos.size, folderCount = folderGroups(videos).size)
             localLoaded = true
             renderLocal()
         }
@@ -1247,6 +1396,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 本机标签页：总览显示文件夹，进到某个文件夹后显示里面的视频 */
     private fun renderLocal() {
+        favoritesTab = false
         resetHomeScroll()
         currentServer = null
         showingServerList = true
@@ -1256,7 +1406,6 @@ class MainActivity : AppCompatActivity() {
             emptyText = getString(R.string.empty_local)
             showFolderInSubtitle = false
             submitEntries(buildFolderEntries())
-            updateHeroStat(localCount = localVideos.size, folderCount = folderGroups(localVideos).size)
         } else {
             pathText = getString(R.string.local_library) + " / " + folderLabel(folder)
             emptyText = getString(R.string.empty_folder)
@@ -1315,6 +1464,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showServerList() {
+        favoritesTab = false
         resetHomeScroll()
         currentServer = null
         showingServerList = true
@@ -1322,7 +1472,6 @@ class MainActivity : AppCompatActivity() {
         // 服务器列表是网络根：最近播放照常显示在上面，不留空位
         refreshRecents()
         servers = serverStore.loadAll()
-        updateHeroStat(serverCount = servers.size)
     }
 
     private fun openServer(server: ServerConfig) {
@@ -1525,13 +1674,36 @@ class MainActivity : AppCompatActivity() {
             browse()
             return
         }
-        // 把当前列表里所有视频一起带进播放页，播放页就能显示列表、切上一个/下一个
+        playEntry(entry, softDecode = false)
+    }
+
+    /**
+     * 播当前列表里的一个视频：把当前列表所有视频一起带进播放页
+     * （列表/上下首），服务器逐条带（收藏页可跨服务器）。
+     * [softDecode] 为真时直接进 libmpv 软解页（长按菜单「软解播放」）。
+     */
+    private fun playEntry(entry: MediaEntry, softDecode: Boolean) {
         val videos = displayedEntries.filter { !it.isDirectory }
-        val index = videos.indexOfFirst { it.uri == entry.uri }
+        val index = videos.indexOfFirst { it.uri == entry.uri }.coerceAtLeast(0)
+        val servers = videos.map {
+            favoriteServerByUri[it.uri]?.takeIf { id -> id.isNotBlank() }
+                ?: currentServer?.id.orEmpty()
+        }
+        if (softDecode) {
+            startActivity(
+                MpvPlayerActivity.intent(
+                    this, entry.uri, entry.name,
+                    servers.getOrNull(index)?.takeIf { it.isNotBlank() },
+                    videos.map { it.uri }, videos.map { it.name }, servers, index
+                )
+            )
+            return
+        }
         startActivity(Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_URI, entry.uri)
             putExtra(PlayerActivity.EXTRA_TITLE, entry.name)
-            server?.let { putExtra(PlayerActivity.EXTRA_SERVER_ID, it.id) }
+            servers.getOrNull(index)?.takeIf { it.isNotBlank() }
+                ?.let { putExtra(PlayerActivity.EXTRA_SERVER_ID, it) }
             putStringArrayListExtra(
                 PlayerActivity.EXTRA_URIS, ArrayList(videos.map { it.uri })
             )
@@ -1539,14 +1711,11 @@ class MainActivity : AppCompatActivity() {
                 PlayerActivity.EXTRA_TITLES, ArrayList(videos.map { it.name })
             )
             putStringArrayListExtra(
-                PlayerActivity.EXTRA_SERVER_IDS,
-                ArrayList(videos.map { server?.id.orEmpty() })
+                PlayerActivity.EXTRA_SERVER_IDS, ArrayList(servers)
             )
-            putExtra(PlayerActivity.EXTRA_INDEX, index.coerceAtLeast(0))
+            putExtra(PlayerActivity.EXTRA_INDEX, index)
         })
     }
-
-    // ------------------------------------------------------------ 杂项
 
     private fun showEmpty(message: String) {
         emptyText = message

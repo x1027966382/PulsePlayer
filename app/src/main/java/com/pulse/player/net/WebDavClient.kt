@@ -110,8 +110,16 @@ class WebDavClient(private val server: ServerConfig) {
         PathProbe(foundPath = null, itemCount = 0, attempts = attempts)
     }
 
-    /** 列目录。[url] 可以是 baseUrl() 本身，也可以是条目 href 解析出来的绝对地址 */
-    suspend fun list(url: String, normalize: Boolean = true): List<MediaEntry> = withContext(Dispatchers.IO) {
+    /**
+     * 列目录。[url] 可以是 baseUrl() 本身，也可以是条目 href 解析出来的绝对地址。
+     * [includeSubtitles] 为真时连同名字幕文件一起返回（播放页找同目录字幕用），
+     * 首页浏览默认不带。
+     */
+    suspend fun list(
+        url: String,
+        normalize: Boolean = true,
+        includeSubtitles: Boolean = false
+    ): List<MediaEntry> = withContext(Dispatchers.IO) {
         val target = if (normalize) normalizeDir(url) else url.trim().substringBefore('?')
         val startedAt = System.currentTimeMillis()
         DebugLog.log("WebDAV", "PROPFIND → $target")
@@ -156,7 +164,7 @@ class WebDavClient(private val server: ServerConfig) {
                     )
                 }
                 val entries = try {
-                    parseMultistatus(xml, target)
+                    parseMultistatus(xml, target, includeSubtitles)
                 } catch (e: Exception) {
                     DebugLog.log(
                         "WebDAV",
@@ -181,7 +189,11 @@ class WebDavClient(private val server: ServerConfig) {
 
     // ------------------------------------------------------------ 解析
 
-    private fun parseMultistatus(xml: String, requestUrl: String): List<MediaEntry> {
+    private fun parseMultistatus(
+        xml: String,
+        requestUrl: String,
+        includeSubtitles: Boolean = false
+    ): List<MediaEntry> {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xml))
 
@@ -209,7 +221,7 @@ class WebDavClient(private val server: ServerConfig) {
                     "collection" -> isDirectory = true
                 }
                 XmlPullParser.END_TAG -> if (tag == "response" && href != null) {
-                    val entry = buildEntry(href, displayName, size, isDirectory, contentType)
+                    val entry = buildEntry(href, displayName, size, isDirectory, contentType, includeSubtitles)
                     if (entry != null && !isSelf(entry.uri, requestUrl)) {
                         result += entry
                     }
@@ -229,7 +241,8 @@ class WebDavClient(private val server: ServerConfig) {
         displayName: String?,
         size: Long,
         isDirectory: Boolean,
-        contentType: String?
+        contentType: String?,
+        includeSubtitles: Boolean = false
     ): MediaEntry? {
         val resolved = resolveHref(rawHref) ?: return null
         // 目录 URL 必须以 / 结尾：否则下一次 PROPFIND 会吃 301，OkHttp 会把方法降级成 GET
@@ -243,7 +256,10 @@ class WebDavClient(private val server: ServerConfig) {
         return when {
             isDirectory -> MediaEntry(name, fullUrl, isDirectory = true)
             isVideoFile(name, contentType) -> MediaEntry(name, fullUrl, isDirectory = false, size = size)
-            else -> null   // 忽略 nfo / srt / 图片等无关文件
+            includeSubtitles &&
+                com.pulse.player.data.SubtitleMatch.isSubtitleFile(name) ->
+                MediaEntry(name, fullUrl, isDirectory = false, size = size)
+            else -> null   // 忽略 nfo / 图片等无关文件（字幕仅在找同名字幕时带上）
         }
     }
 
@@ -276,8 +292,8 @@ class WebDavClient(private val server: ServerConfig) {
             401 -> buildString {
                 append("认证失败（401）。\n账号或密码不对")
                 if (wwwAuthenticate?.contains("Digest", ignoreCase = true) == true) {
-                    append("，而且这台服务器要求 Digest 认证。\n")
-                    append("建议改用 SMB 连接，或给该账号设置一个应用专用密码。")
+                    append("（服务器要求 Digest 认证，已自动尝试仍被拒）。\n")
+                    append("检查账号密码，或给该账号设置一个应用专用密码。")
                 } else {
                     append("。群晖、Nextcloud 开了两步验证时，要用「应用密码」。")
                 }

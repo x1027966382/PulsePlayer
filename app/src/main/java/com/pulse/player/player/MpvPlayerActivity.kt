@@ -19,14 +19,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -48,6 +46,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Slider
@@ -56,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -84,7 +85,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.pulse.player.R
+import androidx.lifecycle.lifecycleScope
 import com.pulse.player.data.DebugLog
+import com.pulse.player.data.FilePrefKeys
+import com.pulse.player.data.FilePrefValues
+import com.pulse.player.data.SubtitleCandidate
+import com.pulse.player.data.SubtitleFinder
 import com.pulse.player.data.PlaybackStore
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.SettingsStore
@@ -100,6 +106,7 @@ import dev.jdtech.mpv.MPVLib
 import dev.jdtech.mpv.registerStreamProtocol
 import kotlin.concurrent.thread
 import kotlin.random.Random
+import kotlinx.coroutines.launch
 
 /**
  * libmpv 软解兜底播放页：Media3 硬解链路进不去时进入
@@ -153,6 +160,24 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var controlsShown by mutableStateOf(true)
     private var playlistOpen by mutableStateOf(false)
     private var moreOpen by mutableStateOf(false)
+    private var subtitleOpen by mutableStateOf(false)
+    private var subtitleDelayMsState by mutableIntStateOf(0)
+    private var subtitleFontScaleState by mutableFloatStateOf(1.0f)
+    private var externalSubtitle by mutableStateOf<SubtitleCandidate?>(null)
+    private var autoSubtitle by mutableStateOf<SubtitleCandidate?>(null)
+    private var subtitleSearching by mutableStateOf(false)
+    private var subtitleChoiceMadeFor: String? = null
+    private var subtitleTrackOptions by mutableStateOf<List<MpvTrack>>(emptyList())
+    /** 待应用的起始进度（硬解切过来/断点续播）与轨道记忆，等文件真正加载后 */
+    private var pendingStartMs = 0L
+    private var pendingTrackRestoreFor: String? = null
+    private var pendingExternalMount: SubtitleCandidate? = null
+    private var pendingMountForUri: String? = null
+    /** loadfile 后短暂等待再 seek/挂字幕，避免作用到上一文件还没卸掉的轨道表 */
+    private var loadReadyAtMs = 0L
+    private var tickCount = 0
+
+    private data class MpvTrack(val id: Long, val label: String, val selected: Boolean)
     private var indicatorText by mutableStateOf<String?>(null)
     private var repeatMode by mutableIntStateOf(0)
     private var speedValue by mutableDoubleStateOf(1.0)
@@ -181,9 +206,9 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     ) { uri ->
         if (uri != null) {
             runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            mpv?.command(arrayOf("sub-add", uri.toString(), "select"))
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "外挂字幕"
+            mountExternalSubtitle(SubtitleCandidate(name, uri.toString()), savePref = true)
             showIndicator("字幕已加载")
-            subtitleValueText = "外挂"
         }
     }
 
@@ -217,6 +242,11 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         applyPlaylistFields()
         // 旧版布局默认值 / updateRepeatButton 的初始同步
         repeatMode = settings.repeatMode
+        subtitleDelayMsState = settings.subtitleDelayMs
+        subtitleFontScaleState = settings.subtitleFontScale
+        applyFileSpeed()
+        pendingStartMs = intent.getLongExtra(EXTRA_START_MS, 0L).takeIf { it > 0 }
+            ?: if (settings.resumeEnabled) playbackStore.positionOf(videoUri) else 0L
         resizeValueText = getString(R.string.resize_fit)
         sleepValueText = getString(R.string.sleep_off)
         audioValueText = getString(R.string.track_auto)
@@ -245,6 +275,9 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         provider = prov
         instance.registerStreamProtocol("pulse", prov)
         instance.init()
+        applySubtitleSettingsToMpv()
+        instance.setPropertyDouble("speed", speedValue)
+        prepareSubtitleForCurrentFile()
         DebugLog.log("MPV", "软解兜底启动：$videoTitle")
 
         setContent {
@@ -292,6 +325,14 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         prov.uri = Uri.parse(videoUri)
         mpv?.command(arrayOf("loadfile", "pulse://media"))
         mpv?.setPropertyBoolean("pause", false)
+        loadReadyAtMs = System.currentTimeMillis() + 800L
+        pendingStartMs = if (settings.resumeEnabled) {
+            playbackStore.positionOf(videoUri)
+        } else 0L
+        applyFileSpeed()
+        mpv?.setPropertyDouble("speed", speedValue)
+        applySubtitleSettingsToMpv()
+        prepareSubtitleForCurrentFile()
         showIndicator("${playlistIndex + 1}/${playlistUris.size} · $videoTitle")
         DebugLog.log("MPV", "软解切歌：$videoTitle")
     }
@@ -310,12 +351,22 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         cancelHideControls()
     }
 
-    private fun panelsOpen(): Boolean = playlistOpen || moreOpen
+    private fun panelsOpen(): Boolean = playlistOpen || moreOpen || subtitleOpen
 
     private fun closePanels() {
         playlistOpen = false
         moreOpen = false
+        subtitleOpen = false
         scheduleHideControls()
+    }
+
+    private fun openSubtitlePanel() {
+        if (screenLocked) return
+        if (subtitleOpen) { closePanels(); return }
+        closePanels()
+        refreshSubtitleTrackOptions()
+        subtitleOpen = true
+        cancelHideControls()
     }
 
     // ------------------------------------------------------------ 播放控制
@@ -332,12 +383,25 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val speed = speeds[speedIndex]
         mpv?.setPropertyDouble("speed", speed)
         speedValue = speed
+        playbackStore.setPrefSpeed(videoUri, speed.toFloat())
         showIndicator("${speed}x")
     }
 
-    private fun seekBy(deltaSec: Double) {
+    /** 每文件倍速记忆优先，没有才用全局默认（吸附到软解页的倍速档位） */
+    private fun applyFileSpeed() {
+        val wanted = (playbackStore.prefSpeed(videoUri) ?: settings.defaultSpeed).toDouble()
+        speedIndex = speeds.indices.minByOrNull { kotlin.math.abs(speeds[it] - wanted) } ?: 1
+        speedValue = speeds[speedIndex]
+    }
+
+    private fun skipIntro() {
+        val seconds = settings.skipIntroSeconds
+        seekBy(seconds.toDouble(), "跳过片头 +${seconds}s")
+    }
+
+    private fun seekBy(deltaSec: Double, label: String? = null) {
         mpv?.command(arrayOf("seek", deltaSec.toString(), "relative"))
-        showIndicator(if (deltaSec < 0) "-10s" else "+10s")
+        showIndicator(label ?: if (deltaSec < 0) "-10s" else "+10s")
     }
 
     private fun cycleRepeat() {
@@ -358,6 +422,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun onPlaybackEnded() {
         if (endedHandled) return
         endedHandled = true
+        playbackStore.setWatched(videoUri, true)
         playbackStore.saveProgress(videoUri, videoTitle, serverId, 0L, durationMs())
         val hasList = playlistUris.size > 1
         if (!hasList) {
@@ -445,14 +510,292 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (nextIdx >= ids.size) {
             instance.command(arrayOf("set", prop, "no"))
             showIndicator("$label 关闭")
-            if (prop == "sid") subtitleValueText = getString(R.string.subtitle_off)
-            if (prop == "aid") audioValueText = "关"
+            if (prop == "sid") {
+                subtitleValueText = getString(R.string.subtitle_off)
+                subtitleChoiceMadeFor = videoUri
+                playbackStore.setFilePref(videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.OFF)
+                playbackStore.setFilePref(videoUri, FilePrefKeys.MPV_SUBTITLE, FilePrefValues.OFF)
+            }
+            if (prop == "aid") {
+                audioValueText = "关"
+                playbackStore.setFilePref(videoUri, FilePrefKeys.MPV_AUDIO, FilePrefValues.OFF)
+            }
         } else {
             instance.setPropertyInt(prop, ids[nextIdx].toInt())
             showIndicator("$label ${ids[nextIdx]}")
-            if (prop == "sid") subtitleValueText = "轨${ids[nextIdx]}"
-            if (prop == "aid") audioValueText = "轨${ids[nextIdx]}"
+            if (prop == "sid") {
+                subtitleValueText = "轨${ids[nextIdx]}"
+                subtitleChoiceMadeFor = videoUri
+                playbackStore.setFilePref(
+                    videoUri, FilePrefKeys.MPV_SUBTITLE, ids[nextIdx].toString()
+                )
+            }
+            if (prop == "aid") {
+                audioValueText = "轨${ids[nextIdx]}"
+                playbackStore.setFilePref(
+                    videoUri, FilePrefKeys.MPV_AUDIO, ids[nextIdx].toString()
+                )
+            }
         }
+    }
+
+    // ------------------------------------------------------------ 字幕（同名自动/抽屉/延迟字号）
+
+    private fun applySubtitleSettingsToMpv() {
+        mpv?.setPropertyDouble("sub-delay", subtitleDelayMsState / 1000.0)
+        // sub-scale 对内嵌 ASS 与外挂文本字幕都生效；sub-font-size 只管文本字幕
+        // 且与 sub-scale 叠加会双倍放大，所以字号只走 sub-scale
+        mpv?.setPropertyDouble("sub-scale", subtitleFontScaleState.toDouble())
+    }
+
+    private fun adjustSubtitleDelay(deltaMs: Int) {
+        val next = (subtitleDelayMsState + deltaMs).coerceIn(-10_000, 10_000)
+        subtitleDelayMsState = next
+        settings.subtitleDelayMs = next
+        applySubtitleSettingsToMpv()
+    }
+
+    private fun resetSubtitleDelay() {
+        subtitleDelayMsState = 0
+        settings.subtitleDelayMs = 0
+        applySubtitleSettingsToMpv()
+    }
+
+    private fun adjustSubtitleFontScale(delta: Float) {
+        val next = (subtitleFontScaleState + delta).coerceIn(0.6f, 2.0f)
+        subtitleFontScaleState = next
+        settings.subtitleFontScale = next
+        applySubtitleSettingsToMpv()
+    }
+
+    /**
+     * 进播放/切集准备字幕（与主播放页同规则）：手动选过的外挂直接挂，
+     * 异步找同目录同名字幕；记忆是关闭/内嵌轨时不自动挂，只留给抽屉展示。
+     */
+    private fun prepareSubtitleForCurrentFile() {
+        val uri = videoUri
+        autoSubtitle = null
+        externalSubtitle = null
+        subtitleChoiceMadeFor = null
+        pendingTrackRestoreFor = uri
+        val pref = playbackStore.filePref(uri, FilePrefKeys.SUBTITLE)
+        val rememberedExternal = FilePrefValues.externalUri(pref)
+        if (rememberedExternal != null) {
+            mountExternalSubtitle(
+                SubtitleCandidate(nameFromUri(rememberedExternal), rememberedExternal),
+                savePref = false
+            )
+        }
+        subtitleSearching = true
+        val server = serverId?.let { serverStore.find(it) }
+        lifecycleScope.launch {
+            val found = SubtitleFinder.find(this@MpvPlayerActivity, server, uri, videoTitle)
+            if (uri != videoUri) return@launch
+            autoSubtitle = found
+            subtitleSearching = false
+            val currentPref = playbackStore.filePref(uri, FilePrefKeys.SUBTITLE)
+            val mpvPref = playbackStore.filePref(uri, FilePrefKeys.MPV_SUBTITLE)
+            val shouldAutoApply = found != null &&
+                subtitleChoiceMadeFor != uri &&
+                externalSubtitle == null &&
+                mpvPref == null &&
+                (currentPref == null || currentPref == FilePrefValues.AUTO)
+            if (shouldAutoApply) {
+                mountExternalSubtitle(found!!, savePref = false)
+                showIndicator("已加载同名字幕")
+            }
+        }
+    }
+
+    private fun nameFromUri(uri: String): String =
+        uri.substringBefore('?').substringBefore('#').substringAfterLast('/')
+            .ifBlank { "外挂字幕" }
+
+    /**
+     * 挂外挂字幕：本地 content/file 直接 sub-add；SMB/WebDAV 字幕 mpv
+     * 自己打不开（带认证），先下载到缓存文件再 sub-add。
+     * 文件还没加载好时排队，等 tick 里确认加载完成再挂。
+     */
+    private fun mountExternalSubtitle(candidate: SubtitleCandidate, savePref: Boolean) {
+        externalSubtitle = candidate
+        subtitleChoiceMadeFor = videoUri
+        if (savePref) {
+            playbackStore.setFilePref(
+                videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.external(candidate.uri)
+            )
+        }
+        subtitleValueText = "外挂"
+        val duration = mpv?.getPropertyDouble("duration") ?: 0.0
+        if (!fileLoaded || duration <= 0 || System.currentTimeMillis() < loadReadyAtMs) {
+            pendingExternalMount = candidate
+            pendingMountForUri = videoUri
+            return
+        }
+        doMountExternalSubtitle(candidate)
+    }
+
+    private fun doMountExternalSubtitle(candidate: SubtitleCandidate) {
+        val scheme = Uri.parse(candidate.uri).scheme?.lowercase().orEmpty()
+        if (scheme == "http" || scheme == "https" || scheme == "smb") {
+            val server = serverId?.let { serverStore.find(it) }
+            lifecycleScope.launch {
+                val path = SubtitleFinder.downloadToCache(
+                    this@MpvPlayerActivity, server, candidate
+                )
+                if (candidate.uri != externalSubtitle?.uri) return@launch
+                if (path != null) {
+                    mpv?.command(arrayOf("sub-add", path, "select"))
+                } else {
+                    showIndicator("字幕加载失败")
+                }
+            }
+        } else {
+            mpv?.command(arrayOf("sub-add", candidate.uri, "select"))
+        }
+    }
+
+    private fun disableSubtitle() {
+        subtitleChoiceMadeFor = videoUri
+        mpv?.command(arrayOf("set", "sid", "no"))
+        subtitleValueText = getString(R.string.subtitle_off)
+        playbackStore.setFilePref(videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.OFF)
+        playbackStore.setFilePref(videoUri, FilePrefKeys.MPV_SUBTITLE, FilePrefValues.OFF)
+        refreshSubtitleTrackOptions()
+        showIndicator("字幕已关闭")
+    }
+
+    private fun applyAutoSubtitle() {
+        playbackStore.setFilePref(videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.AUTO)
+        playbackStore.setFilePref(videoUri, FilePrefKeys.MPV_SUBTITLE, null)
+        val found = autoSubtitle
+        if (found != null) {
+            mountExternalSubtitle(found, savePref = false)
+            showIndicator("已加载同名字幕")
+        } else if (subtitleSearching) {
+            showIndicator("正在查找同名字幕…")
+        } else {
+            showIndicator("同目录没有同名字幕")
+        }
+    }
+
+    private fun selectSubtitleTrack(track: MpvTrack) {
+        subtitleChoiceMadeFor = videoUri
+        mpv?.setPropertyInt("sid", track.id.toInt())
+        subtitleValueText = track.label
+        playbackStore.setFilePref(videoUri, FilePrefKeys.MPV_SUBTITLE, track.id.toString())
+        refreshSubtitleTrackOptions()
+    }
+
+    private fun refreshSubtitleTrackOptions() {
+        val instance = mpv
+        if (instance == null) {
+            subtitleTrackOptions = emptyList()
+            return
+        }
+        val count = instance.getPropertyLong("track-list/count")?.toInt() ?: 0
+        val currentSid = instance.getPropertyLong("sid") ?: -1L
+        val options = mutableListOf<MpvTrack>()
+        for (i in 0 until count) {
+            if (instance.getPropertyString("track-list/$i/type") != "sub") continue
+            val id = instance.getPropertyLong("track-list/$i/id") ?: continue
+            val title = instance.getPropertyString("track-list/$i/title")?.takeIf { it.isNotBlank() }
+            val lang = instance.getPropertyString("track-list/$i/lang")?.takeIf { it.isNotBlank() }
+            val external = instance.getPropertyBoolean("track-list/$i/external") == true
+            val label = when {
+                external && externalSubtitle != null -> "外挂 · ${externalSubtitle!!.name}"
+                title != null && lang != null -> "$title · $lang"
+                title != null -> title
+                lang != null -> "字幕 · $lang"
+                else -> "字幕轨 $id"
+            }
+            options += MpvTrack(id, label, selected = id == currentSid)
+        }
+        subtitleTrackOptions = options
+    }
+
+    /** 文件加载后应用待办：起始进度 / 外挂字幕挂载 / 每文件轨道记忆 */
+    private fun applyPendingAfterLoad() {
+        val instance = mpv ?: return
+        if (System.currentTimeMillis() < loadReadyAtMs) return
+        val duration = instance.getPropertyDouble("duration") ?: 0.0
+        if (duration <= 0) return
+        if (pendingStartMs > 3_000) {
+            instance.command(arrayOf("seek", (pendingStartMs / 1000.0).toString(), "absolute"))
+        }
+        pendingStartMs = 0L
+        val mount = pendingExternalMount
+        if (mount != null && pendingMountForUri == videoUri) {
+            pendingExternalMount = null
+            pendingMountForUri = null
+            doMountExternalSubtitle(mount)
+        }
+        if (pendingTrackRestoreFor == videoUri) {
+            val count = instance.getPropertyLong("track-list/count")?.toInt() ?: 0
+            if (count > 0) {
+                pendingTrackRestoreFor = null
+                restoreMpvTracks(instance, count)
+            }
+        }
+    }
+
+    private fun restoreMpvTracks(instance: MPVLib, trackCount: Int) {
+        fun trackIds(type: String): List<Long> {
+            val ids = mutableListOf<Long>()
+            for (i in 0 until trackCount) {
+                if (instance.getPropertyString("track-list/$i/type") == type) {
+                    instance.getPropertyLong("track-list/$i/id")?.let { ids += it }
+                }
+            }
+            return ids
+        }
+        when (val audioPref = playbackStore.filePref(videoUri, FilePrefKeys.MPV_AUDIO)) {
+            FilePrefValues.OFF -> instance.command(arrayOf("set", "aid", "no"))
+            null, FilePrefValues.AUTO -> Unit
+            else -> audioPref.toLongOrNull()
+                ?.takeIf { it in trackIds("audio") }
+                ?.let { instance.setPropertyInt("aid", it.toInt()) }
+        }
+        val subtitlePref = playbackStore.filePref(videoUri, FilePrefKeys.SUBTITLE)
+        when (val mpvSubPref = playbackStore.filePref(videoUri, FilePrefKeys.MPV_SUBTITLE)) {
+            FilePrefValues.OFF -> {
+                instance.command(arrayOf("set", "sid", "no"))
+                subtitleValueText = getString(R.string.subtitle_off)
+            }
+            null, FilePrefValues.AUTO -> {
+                if (subtitlePref == FilePrefValues.OFF) {
+                    instance.command(arrayOf("set", "sid", "no"))
+                    subtitleValueText = getString(R.string.subtitle_off)
+                }
+            }
+            else -> {
+                // 外挂字幕已挂载时不让内嵌轨记忆抢回去
+                if (externalSubtitle == null) {
+                    mpvSubPref.toLongOrNull()
+                        ?.takeIf { it in trackIds("sub") }
+                        ?.let {
+                            instance.setPropertyInt("sid", it.toInt())
+                            subtitleValueText = "轨$it"
+                        }
+                }
+            }
+        }
+    }
+
+    /** 切回硬解：带当前进度与列表回主播放页，本页结束 */
+    private fun switchToHardDecode() {
+        persistProgress()
+        val positionMs = ((mpv?.getPropertyDouble("time-pos") ?: 0.0) * 1000).toLong()
+        startActivity(Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_URI, videoUri)
+            putExtra(PlayerActivity.EXTRA_TITLE, videoTitle)
+            serverId?.let { putExtra(PlayerActivity.EXTRA_SERVER_ID, it) }
+            putStringArrayListExtra(PlayerActivity.EXTRA_URIS, ArrayList(playlistUris))
+            putStringArrayListExtra(PlayerActivity.EXTRA_TITLES, ArrayList(playlistTitles))
+            putStringArrayListExtra(PlayerActivity.EXTRA_SERVER_IDS, ArrayList(playlistServers))
+            putExtra(PlayerActivity.EXTRA_INDEX, playlistIndex)
+            putExtra(PlayerActivity.EXTRA_START_MS, positionMs)
+        })
+        finish()
     }
 
     private fun pickSubtitle() {
@@ -658,6 +1001,11 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun updateProgress() {
         val instance = mpv ?: return
         if (!surfaceReady) return
+        applyPendingAfterLoad()
+        // 与主播放页一致：播放中每约 5 秒存一次断点（tick 500ms）
+        if (++tickCount % 10 == 0 && instance.getPropertyBoolean("pause") != true) {
+            persistProgress()
+        }
         val position = instance.getPropertyDouble("time-pos") ?: 0.0
         val duration = instance.getPropertyDouble("duration") ?: 0.0
         val paused = instance.getPropertyBoolean("pause") ?: false
@@ -782,21 +1130,30 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         ) { closePanels() }
                 )
             }
+            // 面板统一底部抽屉（与主播放页一致）
             if (playlistOpen) {
                 PlaylistPanel(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
-                        .width(300.dp)
-                        .fillMaxHeight()
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.72f)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                )
+            }
+            if (subtitleOpen) {
+                SubtitlePanel(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
                 )
             }
             if (moreOpen) {
                 MorePanel(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 64.dp, end = 12.dp)
-                        .width(300.dp)
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
                 )
             }
             indicatorText?.let { text ->
@@ -823,6 +1180,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    /** 顶栏只留返回 + 标题 + 更多；投屏收进更多抽屉（与主播放页一致） */
     @Composable
     private fun TopBar(modifier: Modifier = Modifier) {
         val shadow = TextStyle(
@@ -834,23 +1192,23 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 .fillMaxWidth()
                 // 刘海屏上把顶栏往下让一点，别压在摄像头下面（旧 applyCutoutPadding）
                 .windowInsetsPadding(WindowInsets.displayCutout)
-                .padding(start = 10.dp, top = 10.dp, end = 12.dp)
+                .padding(start = 8.dp, top = 8.dp, end = 8.dp)
         ) {
             PlayerIconButton(
                 iconRes = R.drawable.ic_back,
                 cdRes = R.string.cd_back,
-                size = 40.dp,
+                size = 48.dp,
                 iconSize = 22.dp,
             ) { finish() }
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(start = 10.dp)
+                    .padding(start = 6.dp)
             ) {
                 Text(
                     text = videoTitle,
                     color = PulseColors.TextPrimary,
-                    fontSize = 14.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -863,25 +1221,17 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         "软解"
                     },
                     color = Color(0xB3FFFFFF),
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = shadow,
                     modifier = Modifier.padding(top = 1.dp),
                 )
             }
-            Spacer(modifier = Modifier.width(4.dp))
-            PlayerIconButton(
-                iconRes = R.drawable.ic_cast,
-                cdRes = R.string.cd_cast,
-                size = 40.dp,
-                iconSize = 22.dp,
-            ) { openCast() }
-            Spacer(modifier = Modifier.width(4.dp))
             PlayerIconButton(
                 iconRes = R.drawable.ic_more,
                 cdRes = R.string.cd_more,
-                size = 40.dp,
+                size = 48.dp,
                 iconSize = 20.dp,
             ) { toggleMorePanel() }
         }
@@ -896,18 +1246,12 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 .padding(start = 12.dp, end = 12.dp, bottom = 14.dp)
         ) {
             SeekRow()
-            // 播放控制：列表 / 上首 / 播放暂停 / 下首 / 倍速
+            // 主控制行：上一个 / -10s / 播放暂停 / +10s / 下一个（与主播放页一致）
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(top = 10.dp)
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.padding(top = 6.dp)
             ) {
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_playlist,
-                    cdRes = R.string.cd_playlist,
-                    size = 44.dp,
-                    iconSize = 24.dp,
-                ) { togglePlaylistPanel() }
-                Spacer(modifier = Modifier.width(14.dp))
                 PlayerIconButton(
                     iconRes = R.drawable.ic_prev,
                     cdRes = R.string.cd_prev,
@@ -915,9 +1259,19 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     iconSize = 26.dp,
                     alpha = if (playlistIndex > 0) 1f else 0.35f,
                 ) { step(-1) }
-                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_replay10,
+                    cdRes = R.string.cd_seek_back,
+                    size = 48.dp,
+                    iconSize = 24.dp,
+                ) { seekBy(-10.0) }
                 PlayPauseButton()
-                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_forward10,
+                    cdRes = R.string.cd_seek_forward,
+                    size = 48.dp,
+                    iconSize = 24.dp,
+                ) { seekBy(10.0) }
                 PlayerIconButton(
                     iconRes = R.drawable.ic_next,
                     cdRes = R.string.cd_next,
@@ -925,72 +1279,60 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     iconSize = 26.dp,
                     alpha = if (playlistIndex < playlistUris.lastIndex) 1f else 0.35f,
                 ) { step(1) }
-                Spacer(modifier = Modifier.width(14.dp))
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_speed,
-                    cdRes = R.string.cd_speed,
-                    size = 44.dp,
-                    iconSize = 24.dp,
-                    tint = if (speedValue != 1.0) PulseColors.Accent else PulseColors.TextPrimary,
-                ) { cycleSpeed() }
             }
-            // 图标快捷行：字幕 / 循环 / 锁定 / 小窗 / 全屏(长按旋转)，可横滑
+            // 快捷行精简 5 键 + 独立旋转键，不横滑：
+            // 字幕 / 比例 / 锁定 / 小窗 / 横竖屏 / 全屏。
+            // 全屏只管沉浸式，旋转单独切换横竖屏（不再藏长按）。
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 modifier = Modifier
+                    .fillMaxWidth()
                     .padding(top = 10.dp)
-                    .horizontalScroll(rememberScrollState())
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color(0x14FFFFFF))
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 PlayerIconButton(
                     iconRes = R.drawable.ic_subtitle,
                     cdRes = R.string.subtitle_pick,
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                ) { pickSubtitle() }
-                Spacer(modifier = Modifier.width(6.dp))
+                    size = 48.dp,
+                    iconSize = 22.dp,
+                ) { openSubtitlePanel() }
                 PlayerIconButton(
-                    iconRes = when (repeatMode) {
-                        2 -> R.drawable.ic_repeat_one
-                        3 -> R.drawable.ic_shuffle
-                        else -> R.drawable.ic_repeat
-                    },
-                    cdRes = R.string.setting_repeat,
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                    tint = if (repeatMode != 0) PulseColors.Accent else PulseColors.TextPrimary,
-                    alpha = if (repeatMode != 0) 1f else 0.75f,
-                ) { cycleRepeat() }
-                Spacer(modifier = Modifier.width(6.dp))
+                    iconRes = R.drawable.ic_resize,
+                    cdRes = R.string.row_resize,
+                    size = 48.dp,
+                    iconSize = 22.dp,
+                ) { cycleResize() }
                 PlayerIconButton(
                     iconRes = R.drawable.ic_unlock,
                     cdRes = R.string.lock_screen,
-                    size = 38.dp,
-                    iconSize = 18.dp,
+                    size = 48.dp,
+                    iconSize = 20.dp,
                 ) { setLocked(true) }
-                Spacer(modifier = Modifier.width(6.dp))
                 PlayerIconButton(
                     iconRes = R.drawable.ic_pip,
                     cdRes = R.string.pip_enter,
-                    size = 38.dp,
-                    iconSize = 18.dp,
+                    size = 48.dp,
+                    iconSize = 20.dp,
                 ) { enterPip() }
-                Spacer(modifier = Modifier.width(6.dp))
-                // 全屏键：点按切换沉浸式全屏（竖屏也生效）；长按旋转横竖屏
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_rotate,
+                    cdRes = R.string.cd_rotate,
+                    size = 48.dp,
+                    iconSize = 22.dp,
+                ) {
+                    val toLandscape =
+                        resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
+                    toggleOrientation()
+                    showIndicator(if (toLandscape) "已转到横屏" else "已转到竖屏")
+                }
                 PlayerIconButton(
                     iconRes = R.drawable.ic_fullscreen,
                     cdRes = R.string.cd_fullscreen,
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                    onLongClick = {
-                        toggleOrientation()
-                        showIndicator(
-                            if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
-                                "已转到竖屏" else "已转到横屏"
-                        )
-                    },
+                    size = 48.dp,
+                    iconSize = 22.dp,
                 ) { toggleFullscreen() }
             }
         }
@@ -1002,8 +1344,8 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         PlayerIconButton(
             iconRes = if (progress.paused) R.drawable.ic_play else R.drawable.ic_pause,
             cdRes = R.string.cd_play_pause,
-            size = 60.dp,
-            iconSize = 30.dp,
+            size = 64.dp,
+            iconSize = 32.dp,
         ) { togglePlayPause() }
     }
 
@@ -1066,38 +1408,70 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 modifier = Modifier.widthIn(min = 44.dp),
             )
             Spacer(modifier = Modifier.width(6.dp))
-            PlayerIconButton(
-                iconRes = R.drawable.ic_replay10,
-                cdRes = R.string.cd_seek_back,
-                size = 34.dp,
-                iconSize = 20.dp,
-            ) { seekBy(-10.0) }
-            Spacer(modifier = Modifier.width(4.dp))
-            PlayerIconButton(
-                iconRes = R.drawable.ic_forward10,
-                cdRes = R.string.cd_seek_forward,
-                size = 34.dp,
-                iconSize = 20.dp,
-            ) { seekBy(10.0) }
+            // 跳片头胶囊：秒数在设置里改（默认 85），与主播放页同位置
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x26FFFFFF))
+                    .clickable { skipIntro() }
+                    .semantics {
+                        contentDescription = "跳过片头 ${settings.skipIntroSeconds} 秒"
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "+${settings.skipIntroSeconds}s",
+                    color = PulseColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            // 倍速数值常显角标，点按循环倍速（非 1.0 亮铜）
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x26FFFFFF))
+                    .clickable { cycleSpeed() }
+                    .semantics {
+                        contentDescription = "播放倍速，当前${formatSpeedValue(speedValue)}"
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = formatSpeedValue(speedValue),
+                    color = if (speedValue != 1.0) {
+                        PulseColors.Accent
+                    } else {
+                        PulseColors.TextPrimary
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
         }
     }
+
+    private fun formatSpeedValue(value: Double): String =
+        if (value == value.toLong().toDouble()) "${value.toLong()}.0x" else "${value}x"
 
     @Composable
     private fun PlaylistPanel(modifier: Modifier = Modifier) {
         Column(
             modifier = modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xF20D0D0D))
-                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
-                .padding(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 14.dp)
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
+                .padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 16.dp)
         ) {
             PanelHandle()
-            Text(
-                text = stringResource(R.string.playlist_title),
-                color = PulseColors.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            PanelHeader(title = stringResource(R.string.playlist_title))
             Text(
                 text = stringResource(
                     R.string.playlist_count, playlistUris.size, playlistIndex + 1
@@ -1113,7 +1487,20 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     .weight(1f)
                     .padding(top = 10.dp)
             ) {
-                itemsIndexed(playlistUris) { index, _ ->
+                // key 不含 index；同 uri 重复用出现序号区分（O(n) 预计算）
+                val playlistKeys = run {
+                    val seen = HashMap<String, Int>()
+                    playlistUris.map { uri ->
+                        val n = seen.getOrDefault(uri, 0)
+                        seen[uri] = n + 1
+                        "$uri#$n"
+                    }
+                }
+                itemsIndexed(
+                    playlistUris,
+                    key = { index, _ -> playlistKeys[index] },
+                    contentType = { _, _ -> "playlist" }
+                ) { index, _ ->
                     val current = index == playlistIndex
                     Text(
                         text = "%02d  %s".format(
@@ -1132,114 +1519,375 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             .clickable {
                                 if (index != playlistIndex) playAt(index) else closePanels()
                             }
+                            .heightIn(min = 48.dp)
                             .padding(horizontal = 12.dp, vertical = 12.dp)
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            ) {
+                AbPill(
+                    text = stringResource(R.string.prev_video),
+                    textColor = Color.White,
+                    modifier = Modifier.weight(1f),
+                ) { step(-1) }
+                Spacer(modifier = Modifier.width(8.dp))
+                AbPill(
+                    text = stringResource(R.string.next_video),
+                    textColor = Color.White,
+                    modifier = Modifier.weight(1f),
+                ) { step(1) }
+            }
+        }
+    }
+
+    /**
+     * 更多抽屉（底部，与主播放页一致）：播放列表 / 投屏 / 音轨 / 字幕轨 /
+     * 循环 / 睡眠 / 信息 / AB 设点，只出现一次。字幕文件与比例在快捷行。
+     */
+    @Composable
+    private fun MorePanel(modifier: Modifier = Modifier) {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.8f).dp
+        Column(
+            modifier = modifier
+                .heightIn(max = maxHeight)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xF20D0D0D))
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
+                .padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 16.dp)
+        ) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                PanelHandle()
+                PanelHeader(title = stringResource(R.string.more_title))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    MoreCell(
+                        iconRes = R.drawable.ic_playlist,
+                        label = stringResource(R.string.playlist_title),
+                        valueText = "${playlistIndex + 1}/${playlistUris.size}",
+                        modifier = Modifier.weight(1f),
+                    ) { togglePlaylistPanel() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_cast,
+                        label = stringResource(R.string.cast),
+                        valueText = null,
+                        modifier = Modifier.weight(1f),
+                    ) { openCast() }
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MoreCell(
+                        iconRes = R.drawable.ic_audio_track,
+                        label = stringResource(R.string.row_audio),
+                        valueText = audioValueText.ifBlank { null },
+                        modifier = Modifier.weight(1f),
+                    ) { cycleTrack("aid", "音轨") }
+                    MoreCell(
+                        iconRes = R.drawable.ic_subtitle,
+                        label = stringResource(R.string.row_subtitle),
+                        valueText = subtitleValueText.ifBlank { null },
+                        modifier = Modifier.weight(1f),
+                    ) { openSubtitlePanel() }
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MoreCell(
+                        iconRes = when (repeatMode) {
+                            2 -> R.drawable.ic_repeat_one
+                            3 -> R.drawable.ic_shuffle
+                            else -> R.drawable.ic_repeat
+                        },
+                        label = stringResource(R.string.setting_repeat),
+                        valueText = stringResource(
+                            when (repeatMode) {
+                                1 -> R.string.repeat_all
+                                2 -> R.string.repeat_one
+                                3 -> R.string.repeat_shuffle
+                                else -> R.string.repeat_off
+                            }
+                        ),
+                        tint = if (repeatMode != 0) {
+                            PulseColors.Accent
+                        } else {
+                            PulseColors.TextPrimary
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { cycleRepeat() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_sleep,
+                        label = stringResource(R.string.row_sleep),
+                        valueText = sleepValueText.ifBlank { null },
+                        modifier = Modifier.weight(1f),
+                    ) { cycleSleep() }
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MoreCell(
+                        iconRes = R.drawable.ic_stats,
+                        label = stringResource(R.string.video_info),
+                        valueText = null,
+                        modifier = Modifier.weight(1f),
+                    ) { showStats() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_chip,
+                        label = "硬解播放",
+                        valueText = "Media3",
+                        modifier = Modifier.weight(1f),
+                    ) { switchToHardDecode() }
+                }
+                // AB 设点（唯一入口）
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                ) {
+                    AbPill(
+                        text = stringResource(R.string.ab_set_a),
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        abA = mpv?.getPropertyDouble("time-pos") ?: -1.0
+                        mpv?.setPropertyDouble("ab-loop-a", abA)
+                        updateAbStatus()
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    AbPill(
+                        text = stringResource(R.string.ab_set_b),
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        abB = mpv?.getPropertyDouble("time-pos") ?: -1.0
+                        mpv?.setPropertyDouble("ab-loop-b", abB)
+                        updateAbStatus()
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    AbPill(
+                        text = stringResource(R.string.ab_loop),
+                        textColor = if (abLoop) {
+                            PulseColors.Accent
+                        } else {
+                            PulseColors.TextPrimary
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { toggleAbLoop() }
+                }
+                if (abStatusText.isNotBlank()) {
+                    Text(
+                        text = abStatusText,
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 11.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
                     )
                 }
             }
         }
     }
 
+
+    /**
+     * 字幕抽屉（与主播放页一致）：关闭 / 同目录同名自动 / 轨道列表 /
+     * 加载外挂文件 / 延迟与字号调节。
+     */
     @Composable
-    private fun MorePanel(modifier: Modifier = Modifier) {
+    private fun SubtitlePanel(modifier: Modifier = Modifier) {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.8f).dp
         Column(
             modifier = modifier
-                .clip(RoundedCornerShape(12.dp))
+                .heightIn(max = maxHeight)
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xF20D0D0D))
-                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
-                .padding(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 12.dp)
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
+                .padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 16.dp)
         ) {
-            PanelHandle()
-            // 图标网格：信息/AB/比例/睡眠
-            Row(modifier = Modifier.fillMaxWidth()) {
-                MoreCell(
-                    iconRes = R.drawable.ic_stats,
-                    cdRes = R.string.video_info,
-                    valueText = null,
-                    modifier = Modifier.weight(1f),
-                ) { showStats() }
-                MoreCell(
-                    iconRes = R.drawable.ic_ab,
-                    cdRes = R.string.ab_loop,
-                    valueText = null,
-                    tint = if (abLoop) PulseColors.Accent else PulseColors.TextPrimary,
-                    modifier = Modifier.weight(1f),
-                ) { toggleAbLoop() }
-                MoreCell(
-                    iconRes = R.drawable.ic_resize,
-                    cdRes = R.string.row_resize,
-                    valueText = resizeValueText,
-                    modifier = Modifier.weight(1f),
-                ) { cycleResize() }
-                MoreCell(
-                    iconRes = R.drawable.ic_sleep,
-                    cdRes = R.string.row_sleep,
-                    valueText = sleepValueText,
-                    modifier = Modifier.weight(1f),
-                ) { cycleSleep() }
-            }
-            // 音轨/字幕轨（后两格留空，与旧布局一致）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp)
-            ) {
-                MoreCell(
-                    iconRes = R.drawable.ic_audio_track,
-                    cdRes = R.string.row_audio,
-                    valueText = audioValueText,
-                    modifier = Modifier.weight(1f),
-                ) { cycleTrack("aid", "音轨") }
-                MoreCell(
-                    iconRes = R.drawable.ic_subtitle,
-                    cdRes = R.string.row_subtitle,
-                    valueText = subtitleValueText,
-                    modifier = Modifier.weight(1f),
-                ) { cycleTrack("sid", "字幕轨") }
-                Spacer(modifier = Modifier.weight(1f))
-                Spacer(modifier = Modifier.weight(1f))
-            }
-            // AB 设点
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp)
-            ) {
-                AbPill(
-                    text = stringResource(R.string.ab_set_a),
-                    textColor = Color.White,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    abA = mpv?.getPropertyDouble("time-pos") ?: -1.0
-                    mpv?.setPropertyDouble("ab-loop-a", abA)
-                    updateAbStatus()
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                PanelHandle()
+                PanelHeader(title = stringResource(R.string.row_subtitle))
+                val anySelected = subtitleTrackOptions.any { it.selected }
+                SubtitleOptionRow(
+                    label = stringResource(R.string.subtitle_off),
+                    subLabel = null,
+                    selected = !anySelected,
+                ) { disableSubtitle() }
+                val auto = autoSubtitle
+                SubtitleOptionRow(
+                    label = "同目录同名字幕",
+                    subLabel = when {
+                        subtitleSearching -> "查找中…"
+                        auto != null -> auto.name
+                        else -> "未找到同名字幕"
+                    },
+                    selected = auto != null && externalSubtitle?.uri == auto.uri,
+                    enabled = auto != null,
+                ) { applyAutoSubtitle() }
+                subtitleTrackOptions.forEach { track ->
+                    SubtitleOptionRow(
+                        label = track.label,
+                        subLabel = null,
+                        selected = track.selected,
+                    ) { selectSubtitleTrack(track) }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                AbPill(
-                    text = stringResource(R.string.ab_set_b),
-                    textColor = Color.White,
-                    modifier = Modifier.weight(1f),
+                SubtitleOptionRow(
+                    label = stringResource(R.string.subtitle_load),
+                    subLabel = "从文件选择器挑一份字幕",
+                    selected = false,
+                ) { pickSubtitle() }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 14.dp)
                 ) {
-                    abB = mpv?.getPropertyDouble("time-pos") ?: -1.0
-                    mpv?.setPropertyDouble("ab-loop-b", abB)
-                    updateAbStatus()
+                    Text(
+                        text = "字幕延迟",
+                        color = PulseColors.TextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.width(64.dp),
+                    )
+                    AbPill(
+                        text = "-0.5s",
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleDelay(-500) }
+                    Text(
+                        text = "%+.2fs".format(subtitleDelayMsState / 1000f),
+                        color = PulseColors.Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(72.dp),
+                    )
+                    AbPill(
+                        text = "+0.5s",
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleDelay(500) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    AbPill(
+                        text = "重置",
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) { resetSubtitleDelay() }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                AbPill(
-                    text = stringResource(R.string.ab_loop),
-                    textColor = PulseColors.Accent,
-                    modifier = Modifier.weight(1f),
-                ) { toggleAbLoop() }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                ) {
+                    Text(
+                        text = "字幕字号",
+                        color = PulseColors.TextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.width(64.dp),
+                    )
+                    AbPill(
+                        text = "减小",
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleFontScale(-0.1f) }
+                    Text(
+                        text = "${(subtitleFontScaleState * 100).toInt()}%",
+                        color = PulseColors.Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(72.dp),
+                    )
+                    AbPill(
+                        text = "增大",
+                        textColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleFontScale(0.1f) }
+                    Spacer(modifier = Modifier.weight(1f))
+                }
             }
+        }
+    }
+
+    @Composable
+    private fun SubtitleOptionRow(
+        label: String,
+        subLabel: String?,
+        selected: Boolean,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .alpha(if (enabled) 1f else 0.45f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (selected) Color(0x1AC8803C) else Color.Transparent)
+                .clickable(enabled = enabled) { onClick() }
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    color = if (selected) PulseColors.Accent else PulseColors.TextPrimary,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subLabel.isNullOrBlank()) {
+                    Text(
+                        text = subLabel,
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+            if (selected) {
+                Text(
+                    text = "✓",
+                    color = PulseColors.Accent,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun PanelHeader(title: String) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             Text(
-                text = abStatusText,
-                color = Color(0xB3FFFFFF),
-                fontSize = 10.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp)
+                text = title,
+                color = PulseColors.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
             )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable { closePanels() }
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = stringResource(R.string.close),
+                    colorFilter = ColorFilter.tint(Color(0xB3FFFFFF)),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 
@@ -1261,25 +1909,24 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    /** 更多抽屉格：图标 + 名称 + 当前值，整格 ≥56dp 高（与主播放页一致） */
     @Composable
     private fun MoreCell(
         iconRes: Int,
-        cdRes: Int,
+        label: String,
         valueText: String?,
         modifier: Modifier = Modifier,
         tint: Color = PulseColors.TextPrimary,
         onClick: () -> Unit,
     ) {
-        val cd = stringResource(cdRes)
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = modifier
-                .padding(horizontal = 4.dp)
-                .height(56.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .heightIn(min = 56.dp)
+                .clip(RoundedCornerShape(8.dp))
                 .clickable { onClick() }
-                .semantics { contentDescription = cd }
+                .semantics { contentDescription = label }
+                .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
             Image(
                 painter = painterResource(iconRes),
@@ -1287,14 +1934,24 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 colorFilter = ColorFilter.tint(tint),
                 modifier = Modifier.size(22.dp),
             )
-            if (valueText != null) {
+            Column(modifier = Modifier.padding(start = 10.dp)) {
                 Text(
-                    text = valueText,
-                    color = PulseColors.Accent,
-                    fontSize = 9.sp,
+                    text = label,
+                    color = PulseColors.TextPrimary,
+                    fontSize = 13.sp,
                     maxLines = 1,
-                    modifier = Modifier.padding(top = 2.dp),
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (!valueText.isNullOrBlank()) {
+                    Text(
+                        text = valueText,
+                        color = PulseColors.Accent,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
+                }
             }
         }
     }
@@ -1309,7 +1966,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Box(
             contentAlignment = Alignment.Center,
             modifier = modifier
-                .height(36.dp)
+                .height(48.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .background(Color(0x26C8803C))
                 .border(1.dp, Color(0x66C8803C), RoundedCornerShape(999.dp))
@@ -1356,7 +2013,6 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /** 圆形半透明黑底纯图标按钮（bg_player_btn 等价物）。 */
-    @OptIn(ExperimentalFoundationApi::class)
     @Composable
     private fun PlayerIconButton(
         iconRes: Int,
@@ -1365,7 +2021,6 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         iconSize: Dp,
         tint: Color = PulseColors.TextPrimary,
         alpha: Float = 1f,
-        onLongClick: (() -> Unit)? = null,
         onClick: () -> Unit,
     ) {
         Box(
@@ -1375,16 +2030,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 .alpha(alpha)
                 .clip(CircleShape)
                 .background(Color(0x59000000))
-                .then(
-                    if (onLongClick != null) {
-                        Modifier.combinedClickable(
-                            onClick = onClick,
-                            onLongClick = onLongClick,
-                        )
-                    } else {
-                        Modifier.clickable { onClick() }
-                    }
-                )
+                .clickable { onClick() }
         ) {
             Image(
                 painter = painterResource(iconRes),
@@ -1403,11 +2049,13 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val EXTRA_TITLES = "mpv_playlist_titles"
         private const val EXTRA_SERVER_IDS = "mpv_playlist_server_ids"
         private const val EXTRA_INDEX = "mpv_playlist_index"
+        private const val EXTRA_START_MS = "mpv_start_ms"
 
         fun intent(
             context: Context, uri: String, title: String, serverId: String?,
             uris: List<String> = emptyList(), titles: List<String> = emptyList(),
-            servers: List<String> = emptyList(), index: Int = 0
+            servers: List<String> = emptyList(), index: Int = 0,
+            startMs: Long = 0L
         ): Intent = Intent(context, MpvPlayerActivity::class.java).apply {
             putExtra(EXTRA_URI, uri)
             putExtra(EXTRA_TITLE, title)
@@ -1416,6 +2064,7 @@ class MpvPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             putStringArrayListExtra(EXTRA_TITLES, ArrayList(titles))
             putStringArrayListExtra(EXTRA_SERVER_IDS, ArrayList(servers))
             putExtra(EXTRA_INDEX, index)
+            putExtra(EXTRA_START_MS, startMs)
         }
     }
 }

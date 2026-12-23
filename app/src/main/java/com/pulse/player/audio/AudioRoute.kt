@@ -52,6 +52,38 @@ object AudioRoute {
         return AudioOutputInfo(kind, label, short, name)
     }
 
+    /**
+     * 可选的输出设备列表（音频输出选择用）：只留能出声的 sink，
+     * 按 蓝牙 > USB > 有线 > HDMI > 内置 排序，同类型同名去重。
+     * 选中后由播放页 setPreferredAudioDevice 指定，选「自动」传 null 回系统路由。
+     */
+    fun outputs(context: Context): List<AudioDeviceInfo> {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return emptyList()
+        val devices = runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.isSink }
+        }.getOrNull().orEmpty()
+        return devices
+            .filter { kindOf(it.type) != OutputKind.OTHER || it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            .distinctBy { it.type to (it.productName?.toString().orEmpty()) }
+            .sortedBy { rank(it.type) }
+    }
+
+    fun deviceById(context: Context, id: Int): AudioDeviceInfo? =
+        outputs(context).firstOrNull { it.id == id }
+
+    /** 单个设备的展示文案，如「蓝牙 · WH-1000XM4」 */
+    fun labelFor(context: Context, device: AudioDeviceInfo): String {
+        val kind = kindOf(device.type)
+        val name = device.productName?.toString()?.takeIf { it.isNotBlank() } ?: ""
+        val short = shortLabel(context, kind)
+        return if (name.isBlank() || name.equals(short, true)) {
+            fullLabel(context, kind)
+        } else {
+            "${fullLabel(context, kind)} · $name"
+        }
+    }
+
     /** 注册设备插拔回调，返回的对象用于注销 */
     fun watch(
         context: Context,

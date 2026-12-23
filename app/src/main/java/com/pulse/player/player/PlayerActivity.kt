@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.MediaMetadata
 import android.media.audiofx.LoudnessEnhancer
 import android.media.session.MediaSession
@@ -32,15 +33,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -109,6 +106,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -132,7 +130,13 @@ import com.pulse.player.audio.AudioOutputInfo
 import com.pulse.player.audio.AudioRoute
 import com.pulse.player.audio.OutputKind
 import com.pulse.player.data.DebugLog
+import com.pulse.player.data.FilePrefKeys
+import com.pulse.player.data.FilePrefValues
 import com.pulse.player.data.PlaybackStore
+import com.pulse.player.data.SubtitleCandidate
+import com.pulse.player.data.SubtitleFinder
+import com.pulse.player.data.SubtitleMatch
+import com.pulse.player.data.TrackMemoryLogic
 import com.pulse.player.data.ServerStore
 import com.pulse.player.data.SettingsStore
 import com.pulse.player.net.CastProxyServer
@@ -144,6 +148,7 @@ import com.pulse.player.playback.FlvRemuxEngine
 import com.pulse.player.playback.FlvSession
 import com.pulse.player.playback.FlvStart
 import com.pulse.player.playback.PulseExtractorsFactory
+import com.pulse.player.playback.PulseRenderersFactory
 import com.pulse.player.playback.SchemeDispatchDataSource
 import com.pulse.player.playback.SoftDecodeLogic
 import com.pulse.player.ui.theme.PulseColors
@@ -152,6 +157,7 @@ import com.pulse.player.util.TextFormat
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlinx.coroutines.launch
 
 /**
  * 全屏视频播放页。
@@ -198,7 +204,7 @@ class PlayerActivity : AppCompatActivity() {
     private var immersive = true // 默认沉浸式全屏，横竖屏一致
 
     // ---- UI 状态（旧版 View 可见性/文案/图标的等价物）----
-    private enum class Panel { NONE, SPEED, STATS, PLAYLIST, CAST, MORE }
+    private enum class Panel { NONE, SPEED, STATS, PLAYLIST, CAST, MORE, SUBTITLE }
 
     private var panel by mutableStateOf(Panel.NONE)
     private var controlsShown by mutableStateOf(true)
@@ -220,6 +226,34 @@ class PlayerActivity : AppCompatActivity() {
     private var castDevices by mutableStateOf<List<Renderer>>(emptyList())
     private var statsRows by mutableStateOf<List<Pair<String, String>>>(emptyList())
     private var playlistProgress by mutableStateOf<Map<String, Float>>(emptyMap())
+
+    // ---- 字幕（同名自动 / 外挂 / 延迟字号）与音频输出选择 ----
+    private var subtitleDelayMsState by mutableIntStateOf(0)
+    /** 解码线程读的延迟值（与 state 同步更新，避免跨线程读 snapshot state） */
+    @Volatile private var subtitleDelayMsVolatile = 0L
+    private var subtitleFontScaleState by mutableFloatStateOf(1.0f)
+    /** 当前挂载的外挂字幕（同名自动或手动选的）；null = 没挂外挂 */
+    private var externalSubtitle by mutableStateOf<SubtitleCandidate?>(null)
+    /** 同目录找到的同名字幕（字幕抽屉里展示/可重新启用） */
+    private var autoSubtitle by mutableStateOf<SubtitleCandidate?>(null)
+    private var autoSubtitleSearchedFor: String? = null
+    private var subtitleSearching by mutableStateOf(false)
+    /** 用户已为当前文件手动选过字幕后，同名查找结果不再自动覆盖 */
+    private var subtitleChoiceMadeFor: String? = null
+    /** 待恢复的每文件轨道记忆（等轨道表就绪后应用一次） */
+    private var pendingTrackRestoreFor: String? = null
+    private var subtitleTrackOptions by mutableStateOf<List<TrackOption>>(emptyList())
+    private var preferredAudioDeviceId: Int? = null
+    private var audioOutputValueText by mutableStateOf("")
+
+    private class TrackOption(
+        val label: String,
+        val descriptor: String,
+        val group: Tracks.Group,
+        val index: Int,
+        val isExternal: Boolean,
+        val selected: Boolean
+    )
 
     /**
      * 进度轮询状态单独隔离：只有进度行读 position/duration/buffered、
@@ -401,7 +435,13 @@ class PlayerActivity : AppCompatActivity() {
         if (settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        currentSpeed = normalizeSpeed(settings.defaultSpeed)
+        subtitleDelayMsState = settings.subtitleDelayMs
+        subtitleDelayMsVolatile = settings.subtitleDelayMs.toLong()
+        subtitleFontScaleState = settings.subtitleFontScale
+        // 软解页切回时带过来的进度优先于断点
+        intent.getLongExtra(EXTRA_START_MS, 0L).takeIf { it > 0 }?.let { forceResumeMs = it }
+        applyFileSpeed()
+        prepareSubtitleForCurrentFile()
         // 旧版布局默认值 / 初始同步
         syncTitleKicker()
         updateRepeatButton()
@@ -565,6 +605,7 @@ class PlayerActivity : AppCompatActivity() {
             this, server, if (remuxMode) null else session
         )
         val exo = ExoPlayer.Builder(this)
+            .setRenderersFactory(PulseRenderersFactory(this) { subtitleDelayMsVolatile })
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(dataSourceFactory, PulseExtractorsFactory(session))
@@ -588,7 +629,10 @@ class PlayerActivity : AppCompatActivity() {
         exo.addAnalyticsListener(analyticsListener)
         // 转码模式首帧也走原生流：和「原生」模式完全一样的解码链路，弱网下一定能出画面。
         // 只有用户第一次拖动 / 断点续播时才切换到 FlvRemuxDataSource 输出的新流。
-        exo.setMediaItem(MediaItem.fromUri(videoUri))
+        exo.setMediaItem(mediaItemForCurrent())
+        preferredAudioDeviceId?.let { id ->
+            AudioRoute.deviceById(this, id)?.let { exo.setPreferredAudioDevice(it) }
+        }
         exo.playWhenReady = true
         exo.prepare()
         exo.setPlaybackSpeed(currentSpeed)
@@ -608,7 +652,8 @@ class PlayerActivity : AppCompatActivity() {
                     startActivity(
                         MpvPlayerActivity.intent(
                             this@PlayerActivity, videoUri, videoTitle, serverId,
-                            playlistUris, playlistTitles, playlistServers, playlistIndex
+                            playlistUris, playlistTitles, playlistServers, playlistIndex,
+                            startMs = absolutePosition()
                         )
                     )
                     finish()
@@ -617,6 +662,12 @@ class PlayerActivity : AppCompatActivity() {
                     errorText = "播放失败"
                     showIndicator("播放失败")
                 }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                refreshTrackValues()
+                refreshSubtitleTrackOptions()
+                restoreTracksOnce()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -995,6 +1046,8 @@ class PlayerActivity : AppCompatActivity() {
         isFlvFile = looksLikeFlv(videoUri)
         remuxOverride = null
         remuxSubtitle = null
+        applyFileSpeed()
+        prepareSubtitleForCurrentFile()
         remuxBaseMs = 0L
         lastReliablePositionMs = 0L
         pendingResumeMs = 0L
@@ -1020,7 +1073,7 @@ class PlayerActivity : AppCompatActivity() {
             resumePosition = if (settings.resumeEnabled) {
                 playbackStore.positionOf(videoUri).takeIf { it > 5_000 } ?: 0L
             } else 0L
-            p.setMediaItem(MediaItem.fromUri(videoUri))
+            p.setMediaItem(mediaItemForCurrent())
             p.setPlaybackSpeed(currentSpeed)
             p.prepare()
             p.playWhenReady = true
@@ -1053,6 +1106,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun applySpeed(value: Float) {
         currentSpeed = value
+        playbackStore.setPrefSpeed(videoUri, value)
         player?.setPlaybackSpeed(value)
         closePanels()
         showIndicator("倍速 ${formatSpeed(value)}")
@@ -1229,39 +1283,403 @@ class PlayerActivity : AppCompatActivity() {
             .onFailure { Toast.makeText(this, "没有可用的文件选择器", Toast.LENGTH_SHORT).show() }
     }
 
-    /** 外挂字幕：换一个带 SubtitleConfiguration 的 MediaItem，保持当前进度与播放状态 */
-    private fun applySubtitle(uri: Uri) {
-        val p = player ?: return
-        val mime = contentResolver.getType(uri).takeUnless { it.isNullOrBlank() }
-            ?: "application/x-subrip"
+    /** 每文件倍速记忆优先，没有才用全局默认倍速 */
+    private fun applyFileSpeed() {
+        currentSpeed = normalizeSpeed(playbackStore.prefSpeed(videoUri) ?: settings.defaultSpeed)
+    }
 
-        val subtitle = MediaItem.SubtitleConfiguration.Builder(uri)
+    /**
+     * 进播放/切集时准备字幕：先按每文件记忆决定外挂字幕（手动选过的直接挂），
+     * 再异步找同目录同名字幕——记忆是「关闭/内嵌轨」时不自动挂，只把结果
+     * 留给字幕抽屉展示；没有记忆或记忆是「自动」时找到就挂。
+     */
+    private fun prepareSubtitleForCurrentFile() {
+        val uri = videoUri
+        autoSubtitle = null
+        autoSubtitleSearchedFor = null
+        subtitleChoiceMadeFor = null
+        pendingTrackRestoreFor = uri
+        val pref = playbackStore.filePref(uri, FilePrefKeys.SUBTITLE)
+        val rememberedExternal = FilePrefValues.externalUri(pref)
+        externalSubtitle = rememberedExternal?.let {
+            SubtitleCandidate(nameFromUri(it), it)
+        }
+        remuxSubtitle = externalSubtitle?.let { subtitleConfig(it) }
+        subtitleSearching = true
+        val server = serverId?.let { serverStore.find(it) }
+        lifecycleScope.launch {
+            val found = SubtitleFinder.find(this@PlayerActivity, server, uri, videoTitle)
+            if (uri != videoUri) return@launch
+            autoSubtitleSearchedFor = uri
+            autoSubtitle = found
+            subtitleSearching = false
+            val currentPref = playbackStore.filePref(uri, FilePrefKeys.SUBTITLE)
+            val shouldAutoApply = found != null &&
+                subtitleChoiceMadeFor != uri &&
+                (currentPref == null || currentPref == FilePrefValues.AUTO)
+            if (shouldAutoApply && externalSubtitle?.uri != found!!.uri) {
+                applyExternalSubtitle(found, savePref = false, indicator = "已加载同名字幕")
+            } else {
+                // 查找结束也要再试一次轨道恢复（此前可能在等查找结果）
+                restoreTracksOnce()
+            }
+        }
+    }
+
+    private fun nameFromUri(uri: String): String =
+        uri.substringBefore('?').substringBefore('#').substringAfterLast('/')
+            .ifBlank { "外挂字幕" }
+
+    private fun subtitleConfig(candidate: SubtitleCandidate): MediaItem.SubtitleConfiguration {
+        val mime = if (SubtitleMatch.isSubtitleFile(candidate.name)) {
+            SubtitleMatch.mimeOf(candidate.name)
+        } else {
+            runCatching { contentResolver.getType(Uri.parse(candidate.uri)) }
+                .getOrNull()?.takeIf { it.isNotBlank() } ?: "application/x-subrip"
+        }
+        return MediaItem.SubtitleConfiguration.Builder(Uri.parse(candidate.uri))
+            .setId(EXTERNAL_SUB_ID)
+            .setLabel(candidate.name)
             .setMimeType(mime)
             .setLanguage("zh")
             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
             .build()
+    }
 
-        if (remuxMode) {
-            // 转码模式不能用 seekTo 恢复进度，重建一条带字幕的合并流
-            remuxSubtitle = subtitle
-            performSeek(absolutePosition())
-            showIndicator("字幕已加载")
+    /** 当前文件的 MediaItem：挂了外挂字幕就一并带上（转码模式同步 remuxSubtitle） */
+    private fun mediaItemForCurrent(): MediaItem {
+        val builder = MediaItem.Builder().setUri(videoUri)
+        val external = externalSubtitle
+        if (external != null) {
+            val config = subtitleConfig(external)
+            remuxSubtitle = config
+            builder.setSubtitleConfigurations(listOf(config))
+        }
+        return builder.build()
+    }
+
+    /** 外挂字幕挂载：换带字幕的 MediaItem，保持进度与播放状态 */
+    private fun applyExternalSubtitle(
+        candidate: SubtitleCandidate,
+        savePref: Boolean,
+        indicator: String?
+    ) {
+        externalSubtitle = candidate
+        subtitleChoiceMadeFor = videoUri
+        if (savePref) {
+            playbackStore.setFilePref(
+                videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.external(candidate.uri)
+            )
+        }
+        // 挂上后等轨道表刷新时强制选中外挂轨（内嵌默认轨可能抢先）
+        pendingTrackRestoreFor = videoUri
+        val p = player
+        if (p == null) {
+            if (indicator != null) showIndicator(indicator)
             return
         }
-
+        if (remuxMode) {
+            remuxSubtitle = subtitleConfig(candidate)
+            performSeek(absolutePosition())
+            if (indicator != null) showIndicator(indicator)
+            return
+        }
         val position = p.currentPosition
         val wasPlaying = p.isPlaying
-        val item = MediaItem.Builder()
-            .setUri(videoUri)
-            .setSubtitleConfigurations(listOf(subtitle))
-            .build()
-
-        p.setMediaItem(item)
+        p.setMediaItem(mediaItemForCurrent())
         p.prepare()
         p.seekTo(position)
         p.setPlaybackSpeed(currentSpeed)
         if (wasPlaying) p.play()
-        showIndicator("字幕已加载")
+        if (indicator != null) showIndicator(indicator)
+    }
+
+    /** 文件选择器选的外挂字幕：手动选择覆盖自动，并记为每文件记忆 */
+    private fun applySubtitle(uri: Uri) {
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        val name = queryDisplayName(uri) ?: nameFromUri(uri.toString())
+        applyExternalSubtitle(SubtitleCandidate(name, uri.toString()), true, "字幕已加载")
+        refreshTrackValues()
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    /** 关闭字幕（记为每文件记忆，下次进来仍关闭；抽屉里可重新开） */
+    private fun disableSubtitle() {
+        subtitleChoiceMadeFor = videoUri
+        pendingTrackRestoreFor = null
+        playbackStore.setFilePref(videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.OFF)
+        player?.let { p ->
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+        }
+        refreshTrackValues()
+        refreshSubtitleTrackOptions()
+        showIndicator("字幕已关闭")
+    }
+
+    /** 字幕抽屉选「同名自动」：记为自动并立即挂上找到的那份 */
+    private fun applyAutoSubtitle() {
+        playbackStore.setFilePref(videoUri, FilePrefKeys.SUBTITLE, FilePrefValues.AUTO)
+        val found = autoSubtitle
+        if (found != null) {
+            applyExternalSubtitle(found, savePref = false, indicator = "已加载同名字幕")
+        } else if (subtitleSearching) {
+            showIndicator("正在查找同名字幕…")
+        } else {
+            showIndicator("同目录没有同名字幕")
+        }
+        refreshTrackValues()
+    }
+
+    /** 字幕抽屉选一条轨道（内嵌或已挂的外挂） */
+    private fun selectSubtitleTrack(option: TrackOption) {
+        val p = player ?: return
+        subtitleChoiceMadeFor = videoUri
+        pendingTrackRestoreFor = null
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(TrackSelectionOverride(option.group.mediaTrackGroup, option.index))
+            .build()
+        val external = externalSubtitle
+        playbackStore.setFilePref(
+            videoUri, FilePrefKeys.SUBTITLE,
+            if (option.isExternal && external != null) {
+                FilePrefValues.external(external.uri)
+            } else {
+                FilePrefValues.track(option.descriptor)
+            }
+        )
+        refreshTrackValues()
+        refreshSubtitleTrackOptions()
+    }
+
+    private fun descriptorOf(format: Format): String = TrackMemoryLogic.descriptor(
+        format.language, format.label, format.sampleMimeType, format.channelCount
+    )
+
+    private fun refreshSubtitleTrackOptions() {
+        val p = player
+        if (p == null) {
+            subtitleTrackOptions = emptyList()
+            return
+        }
+        val options = mutableListOf<TrackOption>()
+        var idx = 1
+        for (g in p.currentTracks.groups) {
+            if (g.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until g.length) {
+                if (!g.isTrackSupported(i)) continue
+                val format = g.getTrackFormat(i)
+                val isExternal = format.id == EXTERNAL_SUB_ID ||
+                    (externalSubtitle != null && format.label == externalSubtitle!!.name)
+                options += TrackOption(
+                    label = if (isExternal) {
+                        "外挂 · ${externalSubtitle?.name ?: format.label ?: "字幕"}"
+                    } else {
+                        trackLabel(format, idx)
+                    },
+                    descriptor = descriptorOf(format),
+                    group = g,
+                    index = i,
+                    isExternal = isExternal,
+                    selected = g.isTrackSelected(i)
+                )
+                idx++
+            }
+        }
+        subtitleTrackOptions = options
+    }
+
+    /**
+     * 应用每文件轨道记忆（音轨/字幕），轨道表就绪后只做一次。
+     * 字幕记忆是自动/外挂且同名查找还没结束时先等着，查找回来再应用；
+     * 用户手动选过之后 pending 已清，不会再被覆盖。
+     */
+    private fun restoreTracksOnce() {
+        if (pendingTrackRestoreFor != videoUri) return
+        val p = player ?: return
+        if (p.currentTracks.groups.isEmpty()) return
+
+        val audioPref = playbackStore.filePref(videoUri, FilePrefKeys.AUDIO)
+        val subtitlePref = playbackStore.filePref(videoUri, FilePrefKeys.SUBTITLE)
+        val waitingForAutoSearch = subtitleSearching &&
+            (subtitlePref == null || subtitlePref == FilePrefValues.AUTO) &&
+            externalSubtitle == null
+        if (waitingForAutoSearch) return
+        pendingTrackRestoreFor = null
+
+        var params = p.trackSelectionParameters.buildUpon()
+        var changed = false
+
+        val audioDescriptor = FilePrefValues.trackDescriptor(audioPref)
+        if (audioDescriptor != null) {
+            val options = mutableListOf<Pair<Tracks.Group, Int>>()
+            val descriptors = mutableListOf<String>()
+            for (g in p.currentTracks.groups) {
+                if (g.type != C.TRACK_TYPE_AUDIO) continue
+                for (i in 0 until g.length) {
+                    if (!g.isTrackSupported(i)) continue
+                    options += g to i
+                    descriptors += descriptorOf(g.getTrackFormat(i))
+                }
+            }
+            val match = TrackMemoryLogic.matchIndex(descriptors, audioDescriptor)
+            if (match >= 0) {
+                params = params.setOverrideForType(
+                    TrackSelectionOverride(options[match].first.mediaTrackGroup, options[match].second)
+                )
+                changed = true
+            }
+        }
+
+        when {
+            subtitlePref == FilePrefValues.OFF -> {
+                params = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                changed = true
+            }
+            FilePrefValues.trackDescriptor(subtitlePref) != null -> {
+                refreshSubtitleTrackOptions()
+                val match = TrackMemoryLogic.matchIndex(
+                    subtitleTrackOptions.map { it.descriptor },
+                    FilePrefValues.trackDescriptor(subtitlePref)
+                )
+                if (match >= 0) {
+                    val option = subtitleTrackOptions[match]
+                    params = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(option.group.mediaTrackGroup, option.index)
+                        )
+                    changed = true
+                }
+            }
+            externalSubtitle != null -> {
+                // 自动/手动外挂：强制选中外挂轨，别让内嵌默认轨抢先
+                refreshSubtitleTrackOptions()
+                val externalOption = subtitleTrackOptions.firstOrNull { it.isExternal }
+                if (externalOption != null) {
+                    params = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(
+                                externalOption.group.mediaTrackGroup, externalOption.index
+                            )
+                        )
+                    changed = true
+                }
+            }
+        }
+        if (changed) p.trackSelectionParameters = params.build()
+        refreshTrackValues()
+        refreshSubtitleTrackOptions()
+    }
+
+    private val applySubtitleDelayRunnable = Runnable {
+        // 已解码的字幕缓冲不会 retro 平移，seek 当前位触发重新解码
+        val p = player ?: return@Runnable
+        if (remuxMode) {
+            performSeek(absolutePosition())
+        } else if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
+            p.seekTo(p.currentPosition)
+        }
+    }
+
+    /** 字幕延迟调节（抽屉步进）：立即持久化，停手 600ms 后 seek 生效 */
+    private fun adjustSubtitleDelay(deltaMs: Int) {
+        val next = (subtitleDelayMsState + deltaMs).coerceIn(-10_000, 10_000)
+        subtitleDelayMsState = next
+        subtitleDelayMsVolatile = next.toLong()
+        settings.subtitleDelayMs = next
+        indicatorHandler.removeCallbacks(applySubtitleDelayRunnable)
+        indicatorHandler.postDelayed(applySubtitleDelayRunnable, 600L)
+    }
+
+    private fun resetSubtitleDelay() {
+        subtitleDelayMsState = 0
+        subtitleDelayMsVolatile = 0L
+        settings.subtitleDelayMs = 0
+        indicatorHandler.removeCallbacks(applySubtitleDelayRunnable)
+        indicatorHandler.postDelayed(applySubtitleDelayRunnable, 600L)
+    }
+
+    /** 字幕字号调节：PlayerView 字幕层分数大小，组合 update 里应用 */
+    private fun adjustSubtitleFontScale(delta: Float) {
+        val next = (subtitleFontScaleState + delta).coerceIn(0.6f, 2.0f)
+        subtitleFontScaleState = next
+        settings.subtitleFontScale = next
+        applySubtitleFontScale()
+    }
+
+    private fun applySubtitleFontScale() {
+        val subtitleView = playerViewRef?.subtitleView ?: return
+        val scale = subtitleFontScaleState
+        // 调过字号就关掉 ASS 内嵌字号，否则分数大小对 ASS 不生效；回到 1.0 恢复
+        subtitleView.setApplyEmbeddedFontSizes(kotlin.math.abs(scale - 1.0f) < 0.01f)
+        subtitleView.setFractionalTextSize(
+            androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * scale
+        )
+    }
+
+    /** 跳片头：按设置秒数快进（默认 85 秒） */
+    private fun skipIntro() {
+        val seconds = settings.skipIntroSeconds
+        performSeek(absolutePosition() + seconds * 1000L)
+        showIndicator("跳过片头 +${seconds}s")
+    }
+
+    /** 强制软解：带当前进度与列表切到 libmpv 页，本页结束（返回直接回首页） */
+    private fun switchToSoftDecode() {
+        persistProgress()
+        val position = stableAbsolutePosition()
+        startActivity(
+            MpvPlayerActivity.intent(
+                this, videoUri, videoTitle, serverId,
+                playlistUris, playlistTitles, playlistServers, playlistIndex,
+                startMs = position
+            )
+        )
+        finish()
+    }
+
+    /**
+     * 音频输出选择（做实）：列系统输出设备，选中走 ExoPlayer
+     * setPreferredAudioDevice 指定；「自动」交回系统路由。
+     * 设备被拔掉时系统会自动回退，胶囊文案随 AudioRoute 监听刷新。
+     */
+    private fun showAudioOutputDialog() {
+        val devices = AudioRoute.outputs(this)
+        val labels = mutableListOf("自动（系统路由）")
+        devices.forEach { labels += AudioRoute.labelFor(this, it) }
+        val checked = devices.indexOfFirst { it.id == preferredAudioDeviceId }
+            .let { if (it < 0) 0 else it + 1 }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.audio_output)
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { dialog, which ->
+                dialog.dismiss()
+                val exo = player as? ExoPlayer
+                if (which == 0) {
+                    preferredAudioDeviceId = null
+                    exo?.setPreferredAudioDevice(null)
+                    audioOutputValueText = ""
+                    showIndicator("音频输出：自动")
+                } else {
+                    val device: AudioDeviceInfo = devices[which - 1]
+                    preferredAudioDeviceId = device.id
+                    exo?.setPreferredAudioDevice(device)
+                    audioOutputValueText = AudioRoute.labelFor(this, device)
+                    showIndicator("音频输出：${audioOutputValueText}")
+                }
+            }
+            .show()
     }
 
     private fun enterPip() {
@@ -1428,24 +1846,11 @@ class PlayerActivity : AppCompatActivity() {
         // AB 图标/按钮亮铜与否由组合按 abLoop 派生
     }
 
-    /** 快捷栏 AB 按钮：已设 A/B 直接开关循环；没设则引导去进度条上设点 */
-    private fun toggleAbQuick() {
-        if (abLoop) {
-            toggleAbLoop()
-            return
-        }
-        if (abA >= 0 && abB > abA) {
-            toggleAbLoop()
-            return
-        }
-        // 没设点就留在更多面板里引导用下方 A/B 设点，不再跳回进度条
-        showIndicator(getString(R.string.ab_quick_hint))
-    }
-
     // ------------------------------------------------------------ 列表循环模式
 
     /** 播完按循环模式决定下一步；单曲循环原地重播，随机播放挑别的项 */
     private fun onPlaybackEnded() {
+        playbackStore.setWatched(videoUri, true)
         playbackStore.saveProgress(videoUri, videoTitle, serverId, 0L, absoluteDuration())
         if (sleepOnEnd) {
             sleepOnEnd = false
@@ -1826,49 +2231,31 @@ class PlayerActivity : AppCompatActivity() {
                         )
                         .build()
                 }
+                playbackStore.setFilePref(
+                    videoUri, FilePrefKeys.AUDIO,
+                    if (sel == null) FilePrefValues.AUTO
+                    else FilePrefValues.track(
+                        descriptorOf(sel.first.getTrackFormat(sel.second))
+                    )
+                )
                 d.dismiss()
                 refreshTrackValues()
             }
             .show()
     }
 
-    private fun showSubtitleTrackDialog() {
-        val p = player ?: return
-        val groups = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-        val labels = mutableListOf(getString(R.string.subtitle_off))
-        val picks = mutableListOf<Pair<Tracks.Group, Int>?>(null)
-        groups.forEach { g ->
-            for (i in 0 until g.length) {
-                if (!g.isTrackSupported(i)) continue
-                labels += trackLabel(g.getTrackFormat(i), labels.size)
-                picks += g to i
-            }
+    /** 字幕入口合并：快捷行与更多抽屉的字幕都先开字幕抽屉，不再直跳文件选择器 */
+    private fun openSubtitlePanel() {
+        if (screenLocked) return
+        if (panel == Panel.SUBTITLE) {
+            closePanels()
+            return
         }
-        labels += getString(R.string.subtitle_load)
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.row_subtitle)
-            .setItems(labels.toTypedArray()) { d, which ->
-                d.dismiss()
-                if (which == labels.lastIndex) {
-                    pickSubtitle()
-                    return@setItems
-                }
-                val sel = picks[which]
-                p.trackSelectionParameters = if (sel == null) {
-                    p.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                        .build()
-                } else {
-                    p.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                        .setOverrideForType(
-                            TrackSelectionOverride(sel.first.mediaTrackGroup, sel.second)
-                        )
-                        .build()
-                }
-                refreshTrackValues()
-            }
-            .show()
+        closePanels()
+        refreshTrackValues()
+        refreshSubtitleTrackOptions()
+        panel = Panel.SUBTITLE
+        cancelHideControls()
     }
 
     private fun refreshTrackValues() {
@@ -1927,6 +2314,7 @@ class PlayerActivity : AppCompatActivity() {
             // lambda 捕获值随之变化，AndroidView 才会重跑 update 解绑/重绑。
             val currentPlayer = player
             val currentResizeMode = resizeModeState
+            val currentFontScale = subtitleFontScaleState
             AndroidView(
                 factory = { context ->
                     PlayerView(context).also { view ->
@@ -1937,6 +2325,7 @@ class PlayerActivity : AppCompatActivity() {
                         // PlayerView 的独立子 View，不受 useController 影响。
                         view.useController = false
                         view.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                        applySubtitleFontScale()
                         view.resizeMode = currentResizeMode
                         hideLegacyViews(view)
                         gestures = PlayerGestures(this@PlayerActivity, view).also {
@@ -1950,6 +2339,8 @@ class PlayerActivity : AppCompatActivity() {
                     if (view.resizeMode != currentResizeMode) {
                         view.resizeMode = currentResizeMode
                     }
+                    // 字号变化时重设字幕层大小（读 state 保证 update 被触发）
+                    if (currentFontScale > 0f) applySubtitleFontScale()
                 },
                 onRelease = { view ->
                     view.player = null
@@ -2016,61 +2407,74 @@ class PlayerActivity : AppCompatActivity() {
             ) {
                 TopBar()
             }
+            // 面板统一底部抽屉：贴底全宽、上滑入，拇指区内操作
             AnimatedVisibility(
                 visible = panel == Panel.PLAYLIST && !inPip,
-                enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 12 },
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 },
                 exit = fadeOut(tween(160)),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
-                    .width(300.dp)
-                    .fillMaxHeight(),
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.72f)
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
                 PlaylistPanel(modifier = Modifier.fillMaxSize())
             }
             AnimatedVisibility(
                 visible = panel == Panel.CAST && !inPip,
-                enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 12 },
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 },
                 exit = fadeOut(tween(160)),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
-                    .width(300.dp)
-                    .fillMaxHeight(),
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.72f)
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
                 CastPanel(modifier = Modifier.fillMaxSize())
             }
             AnimatedVisibility(
                 visible = panel == Panel.MORE && !inPip,
-                enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 12 },
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 },
                 exit = fadeOut(tween(160)),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp)
-                    .width(300.dp),
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
                 MorePanel()
             }
             AnimatedVisibility(
                 visible = panel == Panel.STATS && !inPip,
-                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { -it / 16 },
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 },
                 exit = fadeOut(tween(160)),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 64.dp, end = 12.dp, bottom = 12.dp),
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
                 StatsPanel()
             }
             AnimatedVisibility(
                 visible = panel == Panel.SPEED && !inPip,
-                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 7 },
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 },
                 exit = fadeOut(tween(160)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 16.dp),
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
                 SpeedPanel()
+            }
+            AnimatedVisibility(
+                visible = panel == Panel.SUBTITLE && !inPip,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+            ) {
+                SubtitlePanel()
             }
             if (errorText != null && !inPip) {
                 ErrorOverlay(modifier = Modifier.align(Alignment.Center))
@@ -2101,6 +2505,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    /** 顶栏只留返回 + 标题 + 更多；投屏收进更多抽屉 */
     @Composable
     private fun TopBar() {
         val shadow = TextStyle(
@@ -2112,23 +2517,23 @@ class PlayerActivity : AppCompatActivity() {
                 .fillMaxWidth()
                 // 刘海屏上把顶栏往下让一点，别压在摄像头下面（旧 applyCutoutPadding）
                 .windowInsetsPadding(WindowInsets.displayCutout)
-                .padding(start = 10.dp, top = 10.dp, end = 12.dp)
+                .padding(start = 8.dp, top = 8.dp, end = 8.dp)
         ) {
             PlayerIconButton(
                 iconRes = R.drawable.ic_back,
                 cd = stringResource(R.string.cd_back),
-                size = 40.dp,
+                size = 48.dp,
                 iconSize = 22.dp,
             ) { finish() }
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(start = 10.dp)
+                    .padding(start = 6.dp)
             ) {
                 Text(
                     text = currentTitle,
                     color = PulseColors.TextPrimary,
-                    fontSize = 14.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -2137,25 +2542,17 @@ class PlayerActivity : AppCompatActivity() {
                 Text(
                     text = currentKicker,
                     color = Color(0xB3FFFFFF),
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = shadow,
                     modifier = Modifier.padding(top = 1.dp),
                 )
             }
-            Spacer(modifier = Modifier.width(4.dp))
-            PlayerIconButton(
-                iconRes = R.drawable.ic_cast,
-                cd = stringResource(R.string.cd_cast),
-                size = 40.dp,
-                iconSize = 22.dp,
-            ) { openCastPanel() }
-            Spacer(modifier = Modifier.width(4.dp))
             PlayerIconButton(
                 iconRes = R.drawable.ic_more,
                 cd = stringResource(R.string.cd_more),
-                size = 40.dp,
+                size = 48.dp,
                 iconSize = 20.dp,
             ) { openMorePanel() }
         }
@@ -2170,18 +2567,13 @@ class PlayerActivity : AppCompatActivity() {
                 .padding(start = 12.dp, end = 12.dp, bottom = 14.dp)
         ) {
             SeekRow()
-            // 播放控制：列表 / 上首 / 播放暂停 / 下首 / 倍速
+            // 主控制行：上一个 / -10s / 播放暂停 / +10s / 下一个
+            // （播放列表进更多抽屉，倍速数值常显在进度行右侧）
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(top = 10.dp)
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.padding(top = 6.dp)
             ) {
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_playlist,
-                    cd = stringResource(R.string.cd_playlist),
-                    size = 44.dp,
-                    iconSize = 24.dp,
-                ) { togglePlaylistPanel() }
-                Spacer(modifier = Modifier.width(14.dp))
                 PlayerIconButton(
                     iconRes = R.drawable.ic_prev,
                     cd = stringResource(R.string.cd_prev),
@@ -2189,9 +2581,19 @@ class PlayerActivity : AppCompatActivity() {
                     iconSize = 26.dp,
                     alpha = if (playlistIndex > 0) 1f else 0.35f,
                 ) { stepPlaylist(-1) }
-                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_replay10,
+                    cd = stringResource(R.string.cd_seek_back),
+                    size = 48.dp,
+                    iconSize = 24.dp,
+                ) { performSeek(absolutePosition() - 10_000L) }
                 PlayPauseButton()
-                Spacer(modifier = Modifier.width(14.dp))
+                PlayerIconButton(
+                    iconRes = R.drawable.ic_forward10,
+                    cd = stringResource(R.string.cd_seek_forward),
+                    size = 48.dp,
+                    iconSize = 24.dp,
+                ) { performSeek(absolutePosition() + 10_000L) }
                 PlayerIconButton(
                     iconRes = R.drawable.ic_next,
                     cd = stringResource(R.string.cd_next),
@@ -2199,117 +2601,61 @@ class PlayerActivity : AppCompatActivity() {
                     iconSize = 26.dp,
                     alpha = if (playlistIndex < playlistUris.lastIndex) 1f else 0.35f,
                 ) { stepPlaylist(1) }
-                Spacer(modifier = Modifier.width(14.dp))
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_speed,
-                    // 倍速纯图标：非 1.0 时亮铜，数值在倍速面板/指示器看
-                    cd = formatSpeed(currentSpeed),
-                    size = 44.dp,
-                    iconSize = 24.dp,
-                    tint = if (abs(currentSpeed - 1.0f) < 0.001f) {
-                        PulseColors.TextPrimary
-                    } else {
-                        PulseColors.Accent
-                    },
-                ) { toggleSpeedPanel() }
             }
-            // 图标快捷行：字幕 / 循环 / 锁定 / 小窗 / 全屏(长按旋转) /
-            // 比例 / 睡眠 / 音轨 / AB / 信息，可横滑
+            // 快捷行精简 5 键 + 独立旋转键，不横滑、等距排满：
+            // 字幕 / 比例 / 锁定 / 小窗 / 横竖屏 / 全屏。
+            // 全屏只管沉浸式隐藏系统栏，旋转单独切换横竖屏（不再藏长按）。
+            // 循环/睡眠/音轨/AB/信息/投屏/列表只在更多抽屉出现一次。
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 modifier = Modifier
+                    .fillMaxWidth()
                     .padding(top = 10.dp)
-                    .horizontalScroll(rememberScrollState())
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color(0x14FFFFFF))
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 PlayerIconButton(
                     iconRes = R.drawable.ic_subtitle,
                     cd = stringResource(R.string.subtitle_pick),
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                ) { pickSubtitle() }
-                Spacer(modifier = Modifier.width(6.dp))
-                PlayerIconButton(
-                    iconRes = when (repeatModeState) {
-                        2 -> R.drawable.ic_repeat_one
-                        3 -> R.drawable.ic_shuffle
-                        else -> R.drawable.ic_repeat
-                    },
-                    cd = stringResource(R.string.setting_repeat),
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                    tint = if (repeatModeState != 0) {
-                        PulseColors.Accent
-                    } else {
-                        PulseColors.TextPrimary
-                    },
-                    alpha = if (repeatModeState != 0) 1f else 0.75f,
-                ) { cycleRepeat() }
-                Spacer(modifier = Modifier.width(6.dp))
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_unlock,
-                    cd = stringResource(R.string.lock_screen),
-                    size = 38.dp,
-                    iconSize = 18.dp,
-                ) { setLocked(true) }
-                Spacer(modifier = Modifier.width(6.dp))
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_pip,
-                    cd = stringResource(R.string.pip_enter),
-                    size = 38.dp,
-                    iconSize = 18.dp,
-                ) { enterPip() }
-                Spacer(modifier = Modifier.width(6.dp))
-                // 全屏键：点按切换沉浸式全屏（竖屏也生效）；长按旋转横竖屏
-                PlayerIconButton(
-                    iconRes = R.drawable.ic_fullscreen,
-                    cd = stringResource(R.string.cd_fullscreen),
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                    onLongClick = {
-                        val toLandscape = !isLandscape()
-                        toggleOrientation()
-                        showIndicator(if (toLandscape) "已转到横屏" else "已转到竖屏")
-                    },
-                ) { toggleFullscreen() }
-                Spacer(modifier = Modifier.width(6.dp))
+                    size = 48.dp,
+                    iconSize = 22.dp,
+                ) { openSubtitlePanel() }
                 PlayerIconButton(
                     iconRes = R.drawable.ic_resize,
                     cd = stringResource(R.string.row_resize),
-                    size = 38.dp,
-                    iconSize = 20.dp,
+                    size = 48.dp,
+                    iconSize = 22.dp,
                 ) { cycleResize() }
-                Spacer(modifier = Modifier.width(6.dp))
                 PlayerIconButton(
-                    iconRes = R.drawable.ic_sleep,
-                    cd = stringResource(R.string.row_sleep),
-                    size = 38.dp,
+                    iconRes = R.drawable.ic_unlock,
+                    cd = stringResource(R.string.lock_screen),
+                    size = 48.dp,
                     iconSize = 20.dp,
-                ) { showSleepDialog() }
-                Spacer(modifier = Modifier.width(6.dp))
+                ) { setLocked(true) }
                 PlayerIconButton(
-                    iconRes = R.drawable.ic_audio_track,
-                    cd = stringResource(R.string.row_audio),
-                    size = 38.dp,
+                    iconRes = R.drawable.ic_pip,
+                    cd = stringResource(R.string.pip_enter),
+                    size = 48.dp,
                     iconSize = 20.dp,
-                ) { showAudioTrackDialog() }
-                Spacer(modifier = Modifier.width(6.dp))
+                ) { enterPip() }
                 PlayerIconButton(
-                    iconRes = R.drawable.ic_ab,
-                    cd = stringResource(R.string.ab_loop),
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                    tint = if (abLoop) PulseColors.Accent else PulseColors.TextPrimary,
-                ) { toggleAbQuick() }
-                Spacer(modifier = Modifier.width(6.dp))
+                    iconRes = R.drawable.ic_rotate,
+                    cd = stringResource(R.string.cd_rotate),
+                    size = 48.dp,
+                    iconSize = 22.dp,
+                ) {
+                    val toLandscape = !isLandscape()
+                    toggleOrientation()
+                    showIndicator(if (toLandscape) "已转到横屏" else "已转到竖屏")
+                }
                 PlayerIconButton(
-                    iconRes = R.drawable.ic_stats,
-                    cd = stringResource(R.string.video_info),
-                    size = 38.dp,
-                    iconSize = 20.dp,
-                ) { toggleStatsPanel() }
+                    iconRes = R.drawable.ic_fullscreen,
+                    cd = stringResource(R.string.cd_fullscreen),
+                    size = 48.dp,
+                    iconSize = 22.dp,
+                ) { toggleFullscreen() }
             }
         }
     }
@@ -2320,8 +2666,8 @@ class PlayerActivity : AppCompatActivity() {
         PlayerIconButton(
             iconRes = if (progress.playing) R.drawable.ic_pause else R.drawable.ic_play,
             cd = stringResource(R.string.cd_play_pause),
-            size = 60.dp,
-            iconSize = 30.dp,
+            size = 64.dp,
+            iconSize = 32.dp,
         ) { togglePlayPause() }
     }
 
@@ -2458,19 +2804,53 @@ class PlayerActivity : AppCompatActivity() {
                 modifier = Modifier.widthIn(min = 44.dp),
             )
             Spacer(modifier = Modifier.width(6.dp))
-            PlayerIconButton(
-                iconRes = R.drawable.ic_replay10,
-                cd = stringResource(R.string.cd_seek_back),
-                size = 34.dp,
-                iconSize = 20.dp,
-            ) { performSeek(absolutePosition() - 10_000L) }
-            Spacer(modifier = Modifier.width(4.dp))
-            PlayerIconButton(
-                iconRes = R.drawable.ic_forward10,
-                cd = stringResource(R.string.cd_seek_forward),
-                size = 34.dp,
-                iconSize = 20.dp,
-            ) { performSeek(absolutePosition() + 10_000L) }
+            // 跳片头胶囊：秒数在设置里改（默认 85），与软解页同位置
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x26FFFFFF))
+                    .clickable { skipIntro() }
+                    .semantics {
+                        contentDescription = "跳过片头 ${settings.skipIntroSeconds} 秒"
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "+${settings.skipIntroSeconds}s",
+                    color = PulseColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            // 倍速数值常显角标，点开倍速抽屉（非 1.0 亮铜）
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x26FFFFFF))
+                    .clickable { toggleSpeedPanel() }
+                    .semantics {
+                        contentDescription = "播放倍速，当前${formatSpeed(currentSpeed)}"
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = formatSpeed(currentSpeed),
+                    color = if (abs(currentSpeed - 1.0f) < 0.001f) {
+                        PulseColors.TextPrimary
+                    } else {
+                        PulseColors.Accent
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
         }
     }
 
@@ -2503,7 +2883,21 @@ class PlayerActivity : AppCompatActivity() {
                     .weight(1f)
                     .padding(top = 10.dp)
             ) {
-                itemsIndexed(playlistUris) { index, uri ->
+                // key 不含 index（重排/切歌不重建条目）；同 uri 重复出现时
+                // 用出现序号区分，保证 key 唯一不崩（O(n) 预计算）
+                val playlistKeys = run {
+                    val seen = HashMap<String, Int>()
+                    playlistUris.map { uri ->
+                        val n = seen.getOrDefault(uri, 0)
+                        seen[uri] = n + 1
+                        "$uri#$n"
+                    }
+                }
+                itemsIndexed(
+                    playlistUris,
+                    key = { index, _ -> playlistKeys[index] },
+                    contentType = { _, _ -> "playlist" }
+                ) { index, uri ->
                     val selected = index == playlistIndex
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2514,7 +2908,8 @@ class PlayerActivity : AppCompatActivity() {
                                 if (selected) Color(0x1AC8803C) else Color.Transparent
                             )
                             .clickable { playAt(index) }
-                            .padding(10.dp)
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = "%02d".format(index + 1),
@@ -2556,21 +2951,6 @@ class PlayerActivity : AppCompatActivity() {
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
-            PillButton(
-                text = stringResource(
-                    when (repeatModeState) {
-                        1 -> R.string.repeat_all
-                        2 -> R.string.repeat_one
-                        3 -> R.string.repeat_shuffle
-                        else -> R.string.repeat_off
-                    }
-                ),
-                textColor = if (repeatModeState != 0) PulseColors.Accent else Color.White,
-                height = 34.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp),
-            ) { cycleRepeat() }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2579,7 +2959,7 @@ class PlayerActivity : AppCompatActivity() {
                 PillButton(
                     text = stringResource(R.string.prev_video),
                     textColor = Color.White,
-                    height = 36.dp,
+                    height = 48.dp,
                     alpha = if (playlistIndex > 0) 1f else 0.4f,
                     modifier = Modifier.weight(1f),
                 ) { stepPlaylist(-1) }
@@ -2587,7 +2967,7 @@ class PlayerActivity : AppCompatActivity() {
                 PillButton(
                     text = stringResource(R.string.next_video),
                     textColor = Color.White,
-                    height = 36.dp,
+                    height = 48.dp,
                     alpha = if (playlistIndex < playlistUris.lastIndex) 1f else 0.4f,
                     modifier = Modifier.weight(1f),
                 ) { stepPlaylist(1) }
@@ -2612,7 +2992,7 @@ class PlayerActivity : AppCompatActivity() {
             PillButton(
                 text = stringResource(R.string.cast_search),
                 textColor = Color.White,
-                height = 36.dp,
+                height = 48.dp,
                 enabled = castSearchEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2625,14 +3005,19 @@ class PlayerActivity : AppCompatActivity() {
                     .weight(1f)
                     .padding(top = 10.dp)
             ) {
-                items(castDevices) { renderer ->
+                items(
+                    castDevices,
+                    key = { it.controlUrl.ifBlank { it.ip } },
+                    contentType = { "cast" }
+                ) { renderer ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { startCast(renderer) }
-                            .padding(horizontal = 10.dp, vertical = 12.dp)
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = renderer.name.ifBlank { renderer.ip },
@@ -2660,7 +3045,7 @@ class PlayerActivity : AppCompatActivity() {
                 PillButton(
                     text = stringResource(R.string.cast_stop),
                     textColor = Color(0xFFFF9E9E),
-                    height = 36.dp,
+                    height = 48.dp,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 10.dp),
@@ -2669,7 +3054,7 @@ class PlayerActivity : AppCompatActivity() {
             PillButton(
                 text = stringResource(R.string.cast_diag),
                 textColor = Color.White,
-                height = 36.dp,
+                height = 48.dp,
                 enabled = castDiagEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2678,26 +3063,87 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 更多抽屉（底部）：低频功能只在这里出现一次——
+     * 播放列表 / 投屏 / 音轨 / 字幕轨 / 循环 / 睡眠 / 信息 / 音频输出 /
+     * FLV 转码模式 / AB 设点。字幕文件与比例在快捷行，不重复。
+     */
     @Composable
     private fun MorePanel() {
-        val maxHeight = (LocalConfiguration.current.screenHeightDp - 76).dp
+        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.8f).dp
         PanelBox(
             modifier = Modifier.heightIn(max = maxHeight),
-            padding = PaddingValues(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 12.dp),
+            padding = PaddingValues(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 16.dp),
         ) {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 PanelHandle()
+                PanelHeader(title = stringResource(R.string.more_title))
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
                 ) {
-                    CloseButton()
+                    MoreCell(
+                        iconRes = R.drawable.ic_playlist,
+                        label = stringResource(R.string.playlist_title),
+                        valueText = "${playlistIndex + 1}/${playlistUris.size}",
+                        modifier = Modifier.weight(1f),
+                    ) { togglePlaylistPanel() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_cast,
+                        label = stringResource(R.string.cast),
+                        valueText = null,
+                        modifier = Modifier.weight(1f),
+                    ) { openCastPanel() }
                 }
-                // 图标网格：信息 / 音频输出 / AB / 转码模式
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MoreCell(
+                        iconRes = R.drawable.ic_audio_track,
+                        label = stringResource(R.string.row_audio),
+                        valueText = audioValueText.ifBlank { null },
+                        modifier = Modifier.weight(1f),
+                    ) { showAudioTrackDialog() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_subtitle,
+                        label = stringResource(R.string.row_subtitle),
+                        valueText = subtitleValueText.ifBlank { null },
+                        modifier = Modifier.weight(1f),
+                    ) { openSubtitlePanel() }
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MoreCell(
+                        iconRes = when (repeatModeState) {
+                            2 -> R.drawable.ic_repeat_one
+                            3 -> R.drawable.ic_shuffle
+                            else -> R.drawable.ic_repeat
+                        },
+                        label = stringResource(R.string.setting_repeat),
+                        valueText = stringResource(
+                            when (repeatModeState) {
+                                1 -> R.string.repeat_all
+                                2 -> R.string.repeat_one
+                                3 -> R.string.repeat_shuffle
+                                else -> R.string.repeat_off
+                            }
+                        ),
+                        tint = if (repeatModeState != 0) {
+                            PulseColors.Accent
+                        } else {
+                            PulseColors.TextPrimary
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { cycleRepeat() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_sleep,
+                        label = stringResource(R.string.row_sleep),
+                        valueText = sleepValueText.ifBlank { null },
+                        modifier = Modifier.weight(1f),
+                    ) { showSleepDialog() }
+                }
                 Row(modifier = Modifier.fillMaxWidth()) {
                     MoreCell(
                         iconRes = R.drawable.ic_stats,
-                        cd = stringResource(R.string.video_info),
+                        label = stringResource(R.string.video_info),
                         valueText = null,
                         modifier = Modifier.weight(1f),
                     ) { toggleStatsPanel() }
@@ -2707,91 +3153,48 @@ class PlayerActivity : AppCompatActivity() {
                             OutputKind.WIRED, OutputKind.USB -> R.drawable.ic_audio_headset
                             else -> R.drawable.ic_audio_speaker
                         },
-                        cd = audioOutput?.label ?: stringResource(R.string.cd_audio),
-                        valueText = null,
-                        tint = if (audioOutput?.isBluetooth == true) {
-                            Color(0xFFF5F2EB)
-                        } else {
-                            Color.White
-                        },
+                        label = stringResource(R.string.audio_output),
+                        valueText = audioOutputValueText.ifBlank { audioOutput?.label },
                         modifier = Modifier.weight(1f),
-                    ) {
-                        val info = AudioRoute.read(this@PlayerActivity)
-                        applyAudioOutput(info)
-                        Toast.makeText(
-                            this@PlayerActivity,
-                            getString(R.string.audio_output_toast, info.label),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    MoreCell(
-                        iconRes = R.drawable.ic_ab,
-                        cd = stringResource(R.string.ab_loop),
-                        valueText = null,
-                        tint = if (abLoop) PulseColors.Accent else PulseColors.TextPrimary,
-                        modifier = Modifier.weight(1f),
-                    ) { toggleAbQuick() }
+                    ) { showAudioOutputDialog() }
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
                     MoreCell(
                         iconRes = R.drawable.ic_bolt,
-                        // 图标格：亮铜 = 转码模式，白 = 原生；非 FLV 淡显
-                        cd = stringResource(
+                        label = "FLV 转码兼容",
+                        // 亮铜 = 转码模式，白 = 原生；非 FLV 淡显
+                        valueText = stringResource(
                             if (remuxMode) R.string.seek_mode_remux else R.string.seek_mode_native
                         ),
-                        valueText = null,
                         tint = if (remuxMode) PulseColors.Accent else Color.White,
                         alpha = if (isFlvFile) 1f else 0.45f,
                         modifier = Modifier.weight(1f),
                     ) { toggleRemuxMode() }
+                    MoreCell(
+                        iconRes = R.drawable.ic_chip,
+                        label = "软解播放",
+                        valueText = "libmpv",
+                        modifier = Modifier.weight(1f),
+                    ) { switchToSoftDecode() }
                 }
-                // 比例 / 睡眠 / 音轨 / 字幕轨
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                ) {
-                    MoreCell(
-                        iconRes = R.drawable.ic_resize,
-                        cd = stringResource(R.string.row_resize),
-                        valueText = resizeLabel(resizeModeState),
-                        modifier = Modifier.weight(1f),
-                    ) { cycleResize() }
-                    MoreCell(
-                        iconRes = R.drawable.ic_sleep,
-                        cd = stringResource(R.string.row_sleep),
-                        valueText = sleepValueText,
-                        modifier = Modifier.weight(1f),
-                    ) { showSleepDialog() }
-                    MoreCell(
-                        iconRes = R.drawable.ic_audio_track,
-                        cd = stringResource(R.string.row_audio),
-                        valueText = audioValueText,
-                        modifier = Modifier.weight(1f),
-                    ) { showAudioTrackDialog() }
-                    MoreCell(
-                        iconRes = R.drawable.ic_subtitle,
-                        cd = stringResource(R.string.row_subtitle),
-                        valueText = subtitleValueText,
-                        modifier = Modifier.weight(1f),
-                    ) { showSubtitleTrackDialog() }
-                }
-                // AB 循环设点
+                // AB 循环设点（唯一入口）
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 10.dp)
+                        .padding(top = 12.dp)
                 ) {
                     PillButton(
                         text = stringResource(R.string.ab_set_a),
                         textColor = Color.White,
-                        height = 36.dp,
+                        height = 48.dp,
                         modifier = Modifier.weight(1f),
                     ) { setAbPoint(true) }
                     Spacer(modifier = Modifier.width(8.dp))
                     PillButton(
                         text = stringResource(R.string.ab_set_b),
                         textColor = Color.White,
-                        height = 36.dp,
+                        height = 48.dp,
                         modifier = Modifier.weight(1f),
                     ) { setAbPoint(false) }
                     Spacer(modifier = Modifier.width(8.dp))
@@ -2802,18 +3205,194 @@ class PlayerActivity : AppCompatActivity() {
                         } else {
                             PulseColors.TextPrimary
                         },
-                        height = 36.dp,
+                        height = 48.dp,
                         modifier = Modifier.weight(1f),
                     ) { toggleAbLoop() }
                 }
-                Text(
-                    text = abStatusText,
-                    color = Color(0xB3FFFFFF),
-                    fontSize = 10.sp,
-                    textAlign = TextAlign.Center,
+                if (abStatusText.isNotBlank()) {
+                    Text(
+                        text = abStatusText,
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 11.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+
+
+    /**
+     * 字幕抽屉（合并入口）：关闭 / 同目录同名自动 / 轨道列表（内嵌+外挂）/
+     * 加载外挂文件 / 延迟与字号调节。快捷行与更多抽屉都进这里。
+     */
+    @Composable
+    private fun SubtitlePanel() {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.8f).dp
+        PanelBox(
+            modifier = Modifier.heightIn(max = maxHeight),
+            padding = PaddingValues(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 16.dp),
+        ) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                PanelHandle()
+                PanelHeader(title = stringResource(R.string.row_subtitle))
+                val anyTrackSelected = subtitleTrackOptions.any { it.selected }
+                SubtitleOptionRow(
+                    label = stringResource(R.string.subtitle_off),
+                    subLabel = null,
+                    selected = !anyTrackSelected,
+                ) { disableSubtitle() }
+                val auto = autoSubtitle
+                SubtitleOptionRow(
+                    label = "同目录同名字幕",
+                    subLabel = when {
+                        subtitleSearching -> "查找中…"
+                        auto != null -> auto.name
+                        else -> "未找到同名字幕"
+                    },
+                    selected = auto != null && externalSubtitle?.uri == auto.uri &&
+                        subtitleTrackOptions.any { it.isExternal && it.selected },
+                    enabled = auto != null,
+                ) { applyAutoSubtitle() }
+                subtitleTrackOptions.forEach { option ->
+                    SubtitleOptionRow(
+                        label = option.label,
+                        subLabel = null,
+                        selected = option.selected,
+                    ) { selectSubtitleTrack(option) }
+                }
+                SubtitleOptionRow(
+                    label = stringResource(R.string.subtitle_load),
+                    subLabel = "从文件选择器挑一份字幕",
+                    selected = false,
+                ) { pickSubtitle() }
+
+                // 延迟 / 字号步进（持久化，主/软解共用同一份设置）
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 6.dp)
+                        .padding(top = 14.dp)
+                ) {
+                    Text(
+                        text = "字幕延迟",
+                        color = PulseColors.TextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.width(64.dp),
+                    )
+                    PillButton(
+                        text = "-0.5s",
+                        textColor = Color.White,
+                        height = 48.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleDelay(-500) }
+                    Text(
+                        text = "%+.2fs".format(subtitleDelayMsState / 1000f),
+                        color = PulseColors.Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(72.dp),
+                    )
+                    PillButton(
+                        text = "+0.5s",
+                        textColor = Color.White,
+                        height = 48.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleDelay(500) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    PillButton(
+                        text = "重置",
+                        textColor = Color.White,
+                        height = 48.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { resetSubtitleDelay() }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                ) {
+                    Text(
+                        text = "字幕字号",
+                        color = PulseColors.TextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.width(64.dp),
+                    )
+                    PillButton(
+                        text = "减小",
+                        textColor = Color.White,
+                        height = 48.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleFontScale(-0.1f) }
+                    Text(
+                        text = "${(subtitleFontScaleState * 100).roundToInt()}%",
+                        color = PulseColors.Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(72.dp),
+                    )
+                    PillButton(
+                        text = "增大",
+                        textColor = Color.White,
+                        height = 48.dp,
+                        modifier = Modifier.weight(1f),
+                    ) { adjustSubtitleFontScale(0.1f) }
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun SubtitleOptionRow(
+        label: String,
+        subLabel: String?,
+        selected: Boolean,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .alpha(if (enabled) 1f else 0.45f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (selected) Color(0x1AC8803C) else Color.Transparent)
+                .clickable(enabled = enabled) { onClick() }
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    color = if (selected) PulseColors.Accent else PulseColors.TextPrimary,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subLabel.isNullOrBlank()) {
+                    Text(
+                        text = subLabel,
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+            if (selected) {
+                Text(
+                    text = "✓",
+                    color = PulseColors.Accent,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
                 )
             }
         }
@@ -2821,11 +3400,9 @@ class PlayerActivity : AppCompatActivity() {
 
     @Composable
     private fun StatsPanel() {
-        val maxHeight = (LocalConfiguration.current.screenHeightDp - 76).dp
+        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.8f).dp
         PanelBox(
-            modifier = Modifier
-                .widthIn(min = 252.dp, max = 340.dp)
-                .heightIn(max = maxHeight),
+            modifier = Modifier.heightIn(max = maxHeight),
             padding = PaddingValues(start = 16.dp, top = 14.dp, end = 12.dp, bottom = 14.dp),
         ) {
             PanelHeader(title = stringResource(R.string.video_info))
@@ -2897,7 +3474,7 @@ class PlayerActivity : AppCompatActivity() {
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(42.dp)
+                                    .height(48.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(
                                         if (selected) {
@@ -2955,14 +3532,14 @@ class PlayerActivity : AppCompatActivity() {
                 PillButton(
                     text = "重试",
                     textColor = PulseColors.Accent,
-                    height = 36.dp,
+                    height = 48.dp,
                     modifier = Modifier.weight(1f),
                 ) { retryPlayback() }
                 Spacer(modifier = Modifier.width(8.dp))
                 PillButton(
                     text = stringResource(R.string.close),
                     textColor = Color.White,
-                    height = 36.dp,
+                    height = 48.dp,
                     modifier = Modifier.weight(1f),
                 ) { errorText = null }
             }
@@ -3009,9 +3586,9 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         Column(
             modifier = modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xF20D0D0D))
-                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
                 .padding(padding),
             content = content,
         )
@@ -3044,7 +3621,7 @@ class PlayerActivity : AppCompatActivity() {
             Text(
                 text = title,
                 color = PulseColors.TextPrimary,
-                fontSize = 13.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
@@ -3057,7 +3634,7 @@ class PlayerActivity : AppCompatActivity() {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(28.dp)
+                .size(48.dp)
                 .clip(CircleShape)
                 .clickable { closePanels() }
         ) {
@@ -3065,31 +3642,31 @@ class PlayerActivity : AppCompatActivity() {
                 painter = painterResource(R.drawable.ic_close),
                 contentDescription = stringResource(R.string.close),
                 colorFilter = ColorFilter.tint(Color(0xB3FFFFFF)),
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
     }
 
+    /** 更多抽屉格：图标 + 名称 + 当前值，整格 ≥56dp 高 */
     @Composable
     private fun MoreCell(
         iconRes: Int,
-        cd: String,
+        label: String,
         valueText: String?,
         modifier: Modifier = Modifier,
         tint: Color = PulseColors.TextPrimary,
         alpha: Float = 1f,
         onClick: () -> Unit,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = modifier
-                .padding(horizontal = 4.dp)
-                .height(56.dp)
+                .heightIn(min = 56.dp)
                 .alpha(alpha)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .clickable { onClick() }
-                .semantics { contentDescription = cd }
+                .semantics { contentDescription = label }
+                .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
             Image(
                 painter = painterResource(iconRes),
@@ -3097,15 +3674,24 @@ class PlayerActivity : AppCompatActivity() {
                 colorFilter = ColorFilter.tint(tint),
                 modifier = Modifier.size(22.dp),
             )
-            if (valueText != null) {
+            Column(modifier = Modifier.padding(start = 10.dp)) {
                 Text(
-                    text = valueText,
-                    color = PulseColors.Accent,
-                    fontSize = 9.sp,
+                    text = label,
+                    color = PulseColors.TextPrimary,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp),
                 )
+                if (!valueText.isNullOrBlank()) {
+                    Text(
+                        text = valueText,
+                        color = PulseColors.Accent,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
+                }
             }
         }
     }
@@ -3142,7 +3728,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /** 圆形半透明黑底纯图标按钮（bg_player_btn 等价物）。 */
-    @OptIn(ExperimentalFoundationApi::class)
     @Composable
     private fun PlayerIconButton(
         iconRes: Int,
@@ -3151,7 +3736,6 @@ class PlayerActivity : AppCompatActivity() {
         iconSize: Dp,
         tint: Color = PulseColors.TextPrimary,
         alpha: Float = 1f,
-        onLongClick: (() -> Unit)? = null,
         onClick: () -> Unit,
     ) {
         Box(
@@ -3161,16 +3745,7 @@ class PlayerActivity : AppCompatActivity() {
                 .alpha(alpha)
                 .clip(CircleShape)
                 .background(Color(0x59000000))
-                .then(
-                    if (onLongClick != null) {
-                        Modifier.combinedClickable(
-                            onClick = onClick,
-                            onLongClick = onLongClick,
-                        )
-                    } else {
-                        Modifier.clickable { onClick() }
-                    }
-                )
+                .clickable { onClick() }
         ) {
             Image(
                 painter = painterResource(iconRes),
@@ -3189,6 +3764,8 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_TITLES = "extra_playlist_titles"
         const val EXTRA_SERVER_IDS = "extra_playlist_server_ids"
         const val EXTRA_INDEX = "extra_playlist_index"
+        const val EXTRA_START_MS = "extra_start_ms"
+        private const val EXTERNAL_SUB_ID = "pulse-external-subtitle"
 
         private const val NOTIFICATION_ID = 1001
         private const val NOTIFICATION_CHANNEL_ID = "pulse_playback"

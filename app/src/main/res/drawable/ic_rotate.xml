@@ -1,10 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 横竖屏切换：中央竖屏手机 + 环绕箭头，与全屏（四角展开）区分 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M16.48,2.52c3.27,1.55 5.61,4.72 5.97,8.48h1.5C23.44,4.84 18.29,0 12,0l-0.66,0.03 3.81,3.81 1.33,-1.32zM10.23,1.75c-0.59,-0.59 -1.54,-0.59 -2.12,0L1.75,8.11c-0.59,0.59 -0.59,1.54 0,2.12l12.02,12.02c0.59,0.59 1.54,0.59 2.12,0L23.25,15.9c0.59,-0.59 0.59,-1.54 0,-2.12L10.23,1.75zM14.83,21.51L3.49,10.17l5.66,-5.66 11.34,11.34 -5.66,5.66zM7.52,21.48C4.25,19.94 1.91,16.76 1.55,13H0.05C0.56,19.16 5.71,24 12,24l0.66,-0.03 -3.81,-3.81 -1.33,1.32z" />
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M10,8.5h4v7h-4zM11.2,9.7h1.6v4.6h-1.6z" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M12,4.2A7.8,7.8 0 0,1 19.8,12" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M20.6,13.6L17.4,12.9L19.3,10.2z" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M12,19.8A7.8,7.8 0 0,1 4.2,12" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.4,10.4L6.6,11.1L4.7,13.8z" />
 </vector>

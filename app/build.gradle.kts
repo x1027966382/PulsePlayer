@@ -12,8 +12,8 @@ android {
         applicationId = "com.pulse.player"
         minSdk = 26 // libmpv 软解兜底要求 API 26+
         targetSdk = 34
-        versionCode = 27
-        versionName = "4.0"
+        versionCode = 28
+        versionName = "4.1"
         // libmpv 只带 arm64
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -47,7 +47,11 @@ android {
                 System.getenv("CI") == "true" -> throw GradleException("CI signing keystore missing: ${ciKeystoreFile.absolutePath}")
                 else -> signingConfigs.getByName("debug")
             }
-            isMinifyEnabled = false
+            // R8 混淆+资源收缩；规则见 proguard-rules.pro（jcifs/libmpv/
+            // Tink 等反射/JNI 依赖保守 keep）。开启后需真机回归：
+            // SMB 连接、WebDAV Basic/Digest、软解播放、加密存储读服务器配置
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

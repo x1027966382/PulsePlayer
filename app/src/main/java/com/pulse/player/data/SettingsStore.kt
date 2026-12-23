@@ -1,21 +1,29 @@
 package com.pulse.player.data
 
 import android.content.Context
-import androidx.appcompat.app.AppCompatDelegate
 
 /**
  * 用户设置。用 SharedPreferences 存，读写都很轻，不需要协程。
  *
- * 主题模式：0 跟随系统 / 1 浅色 / 2 深色
+ * 纯黑是固定界面身份，不提供主题切换；旧版存下的 theme_mode 键
+ * 留在偏好文件里不再读取，不影响其它偏好。
  */
 class SettingsStore(context: Context) {
 
     private val sp = context.applicationContext
         .getSharedPreferences("pulse_settings", Context.MODE_PRIVATE)
 
-    var themeMode: Int
-        get() = sp.getInt(KEY_THEME, THEME_FOLLOW_SYSTEM)
-        set(value) = sp.edit().putInt(KEY_THEME, value).apply()
+    init {
+        // 名称排序方向修正迁移（一次性）：旧版名称升/降与时间/大小相反，
+        // 当前按名称排序时翻转已存偏好，修正后顺序与修正前一致
+        if (!sp.getBoolean(KEY_SORT_DIR_MIGRATED, false)) {
+            val migrated = EntryListLogic.migratedAscending(sortMode, sortAscending)
+            sp.edit()
+                .putBoolean(KEY_SORT_ASC, migrated)
+                .putBoolean(KEY_SORT_DIR_MIGRATED, true)
+                .apply()
+        }
+    }
 
     /** 默认倍速，对应 SPEEDS 数组下标 */
     var defaultSpeed: Float
@@ -140,27 +148,28 @@ class SettingsStore(context: Context) {
         get() = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
         set(value) = sp.edit().putLong(KEY_LAST_UPDATE_CHECK, value).apply()
 
+    /** 字幕延迟（毫秒）：正数字幕晚出、负数早出，主/软解两页共用 */
+    var subtitleDelayMs: Int
+        get() = sp.getInt(KEY_SUB_DELAY, 0)
+        set(value) = sp.edit().putInt(KEY_SUB_DELAY, value.coerceIn(-10_000, 10_000)).apply()
+
+    /** 字幕字号倍率（1.0 = 默认），主/软解两页共用 */
+    var subtitleFontScale: Float
+        get() = sp.getFloat(KEY_SUB_FONT_SCALE, 1.0f)
+        set(value) = sp.edit()
+            .putFloat(KEY_SUB_FONT_SCALE, value.coerceIn(0.6f, 2.0f)).apply()
+
+    /** 跳片头秒数（播放页「跳片头」按钮），默认 85 */
+    var skipIntroSeconds: Int
+        get() = sp.getInt(KEY_SKIP_INTRO, 85)
+        set(value) = sp.edit().putInt(KEY_SKIP_INTRO, value.coerceIn(5, 600)).apply()
+
     /** 用户点「忽略此版本」的 tag，静默检查不再弹这一版；手动检查不受影响 */
     var skippedUpdateTag: String
         get() = sp.getString(KEY_SKIPPED_UPDATE, "") ?: ""
         set(value) = sp.edit().putString(KEY_SKIPPED_UPDATE, value).apply()
 
-    fun applyTheme() {
-        AppCompatDelegate.setDefaultNightMode(
-            when (themeMode) {
-                THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
-                THEME_DARK -> AppCompatDelegate.MODE_NIGHT_YES
-                else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-            }
-        )
-    }
-
     companion object {
-        const val THEME_FOLLOW_SYSTEM = 0
-        const val THEME_LIGHT = 1
-        const val THEME_DARK = 2
-
-        private const val KEY_THEME = "theme_mode"
         private const val KEY_SPEED = "default_speed"
         private const val KEY_SEEK_STEP = "seek_step"
         private const val KEY_RESUME = "resume"
@@ -179,11 +188,15 @@ class SettingsStore(context: Context) {
         private const val KEY_NETWORK_THUMBS = "network_thumbnails"
         private const val KEY_SORT_MODE = "sort_mode"
         private const val KEY_SORT_ASC = "sort_ascending"
+        private const val KEY_SORT_DIR_MIGRATED = "sort_dir_migrated_v1"
         private const val KEY_DEFAULT_RESIZE = "default_resize"
         private const val KEY_VOLUME_BOOST = "volume_boost"
         private const val KEY_SKIP_SILENCE = "skip_silence"
         private const val KEY_AUTO_UPDATE = "auto_update_check"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check_at"
         private const val KEY_SKIPPED_UPDATE = "skipped_update_tag"
+        private const val KEY_SUB_DELAY = "subtitle_delay_ms"
+        private const val KEY_SUB_FONT_SCALE = "subtitle_font_scale"
+        private const val KEY_SKIP_INTRO = "skip_intro_seconds"
     }
 }

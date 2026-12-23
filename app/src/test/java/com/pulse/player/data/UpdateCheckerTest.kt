@@ -73,4 +73,53 @@ class UpdateCheckerTest {
         assertNull(UpdateChecker.parseReleaseJson("not json"))
         assertNull(UpdateChecker.parseReleaseJson("""{"tag_name":"nightly"}"""))
     }
+
+    @Test fun parseLatestRedirectBuildsApkUrl() {
+        // API 403 限流兜底：302 Location → tag → 按命名约定构造 APK 直链
+        val r = UpdateChecker.parseLatestRedirect(
+            "https://github.com/x1027966382/PulsePlayer/releases/tag/v4.1-build23"
+        )!!
+        assertEquals("v4.1-build23", r.tag)
+        assertEquals("4.1", r.version)
+        assertEquals(23, r.build)
+        assertEquals("v4.1-build23", r.displayVersion)
+        assertEquals("", r.notes)
+        assertEquals(
+            "https://github.com/x1027966382/PulsePlayer/releases/tag/v4.1-build23",
+            r.pageUrl
+        )
+        assertEquals(
+            "https://github.com/x1027966382/PulsePlayer/releases/download/" +
+                "v4.1-build23/PulsePlayer-v4.1-build23.apk",
+            r.downloadUrl
+        )
+    }
+
+    @Test fun parseLatestRedirectVariants() {
+        // 相对 Location、无 build 号、尾斜杠/query 都能解析
+        val rel = UpdateChecker.parseLatestRedirect(
+            "/x1027966382/PulsePlayer/releases/tag/v4.2"
+        )!!
+        assertEquals("4.2", rel.version)
+        assertNull(rel.build)
+        assertTrue(rel.downloadUrl.endsWith("/v4.2/PulsePlayer-v4.2.apk"))
+        val q = UpdateChecker.parseLatestRedirect(
+            "https://github.com/x1027966382/PulsePlayer/releases/tag/v4.2-build5/?x=1#y"
+        )!!
+        assertEquals("v4.2-build5", q.tag)
+        // 坏 Location 不崩、返回 null
+        assertNull(UpdateChecker.parseLatestRedirect(null))
+        assertNull(UpdateChecker.parseLatestRedirect(""))
+        assertNull(UpdateChecker.parseLatestRedirect("https://github.com/login"))
+        assertNull(
+            UpdateChecker.parseLatestRedirect(
+                "https://github.com/x1027966382/PulsePlayer/releases/tag/nightly"
+            )
+        )
+        assertNull(
+            UpdateChecker.parseLatestRedirect(
+                "https://github.com/x1027966382/PulsePlayer/releases/tag/"
+            )
+        )
+    }
 }

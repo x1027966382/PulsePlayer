@@ -19,6 +19,15 @@ object UpdateChecker {
     private const val LATEST_URL =
         "https://api.github.com/repos/x1027966382/PulsePlayer/releases/latest"
 
+    /**
+     * API 兜底：网页版 latest 会 302 到 /releases/tag/<tag>，不走 api.github.com，
+     * 不受未认证 API 限流（60 次/小时/IP，共享出口 IP 下很容易吃满回 403）。
+     */
+    private const val LATEST_PAGE_URL =
+        "https://github.com/x1027966382/PulsePlayer/releases/latest"
+    private const val RELEASES_BASE =
+        "https://github.com/x1027966382/PulsePlayer/releases"
+
     /** 静默检查间隔：每天最多一次 */
     const val SILENT_INTERVAL_MS = 24L * 60 * 60 * 1000
 
@@ -123,10 +132,38 @@ object UpdateChecker {
     }
 
     /**
-     * 同步检查（调用方放后台线程）。任何网络/解析失败都收敛成 Failed 并记日志，不抛。
+     * 解析 releases/latest 的 302 Location（绝对或相对都认）：
+     * …/releases/tag/v4.1-build23 → ReleaseInfo。
+     * 拿不到 release notes（空串可接受）；APK 直链按发布命名约定构造
+     * PulsePlayer-<tag>.apk。Location 不合格式/tag 解析不了返回 null。
+     */
+    fun parseLatestRedirect(location: String?): ReleaseInfo? {
+        val loc = location?.trim().orEmpty()
+        val marker = "/releases/tag/"
+        val idx = loc.indexOf(marker)
+        if (idx < 0) return null
+        // tag 后可能跟 ?query / #fragment / 尾斜杠，都截掉
+        val tag = loc.substring(idx + marker.length)
+            .substringBefore('?').substringBefore('#').trimEnd('/')
+        if (tag.isEmpty() || '/' in tag) return null
+        val (version, build) = parseTag(tag) ?: return null
+        return ReleaseInfo(
+            tag = tag,
+            version = version,
+            build = build,
+            notes = "",
+            pageUrl = "$RELEASES_BASE/tag/$tag",
+            apkUrl = "$RELEASES_BASE/download/$tag/PulsePlayer-$tag.apk",
+        )
+    }
+
+    /**
+     * 同步检查（调用方放后台线程）。先查 API（有 release notes 和真实资产链接）；
+     * API 任何失败（403 限流/解析不了/网络异常）再兜底网页重定向解析 tag。
+     * 两条都失败才收敛成 Failed 并记日志，不抛。
      */
     fun check(currentVersion: String): Outcome {
-        return try {
+        val apiFailure = try {
             val request = Request.Builder()
                 .url(LATEST_URL)
                 .header("Accept", "application/vnd.github+json")
@@ -134,28 +171,71 @@ object UpdateChecker {
                 .build()
             HttpClients.createFast(null).newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    DebugLog.log("UPDATE", "检查更新失败 HTTP ${resp.code}")
-                    return Outcome.Failed("服务器返回 ${resp.code}")
-                }
-                val body = resp.body?.string().orEmpty()
-                val release = parseReleaseJson(body)
-                    ?: run {
-                        DebugLog.log("UPDATE", "检查更新失败：响应解析不了")
-                        return Outcome.Failed("响应解析失败")
-                    }
-                DebugLog.log(
-                    "UPDATE",
-                    "检查更新：当前 v$currentVersion，最新 ${release.displayVersion}"
-                )
-                if (isNewer(release.version, currentVersion)) {
-                    Outcome.UpdateAvailable(release)
+                    DebugLog.log("UPDATE", "检查更新 API 失败 HTTP ${resp.code}，走重定向兜底")
+                    "服务器返回 ${resp.code}"
                 } else {
-                    Outcome.Latest(release)
+                    val release = parseReleaseJson(resp.body?.string().orEmpty())
+                    if (release == null) {
+                        DebugLog.log("UPDATE", "检查更新 API 响应解析不了，走重定向兜底")
+                        "响应解析失败"
+                    } else {
+                        return outcomeOf(release, currentVersion)
+                    }
                 }
             }
         } catch (t: Throwable) {
-            DebugLog.log("UPDATE", "检查更新失败：${t.javaClass.simpleName} ${t.message ?: ""}")
-            Outcome.Failed("网络不可用")
+            DebugLog.log(
+                "UPDATE",
+                "检查更新 API 失败：${t.javaClass.simpleName} ${t.message ?: ""}，走重定向兜底"
+            )
+            "网络不可用"
+        }
+        return checkViaRedirect(currentVersion) ?: Outcome.Failed(apiFailure)
+    }
+
+    private fun outcomeOf(release: ReleaseInfo, currentVersion: String): Outcome {
+        DebugLog.log(
+            "UPDATE",
+            "检查更新：当前 v$currentVersion，最新 ${release.displayVersion}"
+        )
+        return if (isNewer(release.version, currentVersion)) {
+            Outcome.UpdateAvailable(release)
+        } else {
+            Outcome.Latest(release)
+        }
+    }
+
+    /** 兜底：HEAD releases/latest 且不跟随重定向，从 Location 解析 tag；失败返回 null */
+    private fun checkViaRedirect(currentVersion: String): Outcome? {
+        return try {
+            val client = HttpClients.createFast(null).newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val request = Request.Builder()
+                .url(LATEST_PAGE_URL)
+                .head()
+                .header("User-Agent", "PulsePlayer/$currentVersion")
+                .build()
+            client.newCall(request).execute().use { resp ->
+                val release = parseLatestRedirect(resp.header("Location"))
+                if (release == null) {
+                    DebugLog.log(
+                        "UPDATE",
+                        "检查更新重定向兜底失败 HTTP ${resp.code} Location=${resp.header("Location")}"
+                    )
+                    null
+                } else {
+                    DebugLog.log("UPDATE", "检查更新重定向兜底成功：${release.displayVersion}")
+                    outcomeOf(release, currentVersion)
+                }
+            }
+        } catch (t: Throwable) {
+            DebugLog.log(
+                "UPDATE",
+                "检查更新重定向兜底失败：${t.javaClass.simpleName} ${t.message ?: ""}"
+            )
+            null
         }
     }
 }

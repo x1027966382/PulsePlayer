@@ -19,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -549,25 +550,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 文字标签 + 铜色下划线（bg_segment_on/off） */
+    /** 文字标签 + 铜色下划线。IntrinsicSize.Min 让下划线 fillMaxWidth = 文字宽，
+     *  否则在 Row 里会撑满整行把后面标签挤没（4.1 真机 bug）。 */
     @Composable
     private fun TabLabel(labelRes: Int, selected: Boolean, onClick: () -> Unit) {
-        Box(
+        Column(
             modifier = Modifier
+                .width(IntrinsicSize.Min)
                 .height(48.dp)
                 .clickable { onClick() }
-                .padding(end = 4.dp)
+                .padding(end = 4.dp),
+            verticalArrangement = Arrangement.Bottom,
         ) {
             Text(
                 text = stringResource(labelRes),
                 color = if (selected) PulseColors.TextPrimary else PulseColors.TextSecondary,
                 fontSize = 16.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                modifier = Modifier.align(Alignment.CenterStart),
+                maxLines = 1,
+                softWrap = false,
             )
+            Spacer(modifier = Modifier.height(6.dp))
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .height(2.dp)
                     .background(
